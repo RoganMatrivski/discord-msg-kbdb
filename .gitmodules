@@ -1,0 +1,3 @@
+[submodule "lib/discord"]
+	path = lib/discord
+	url = git@github.com:RoganMatrivski/discrot.git

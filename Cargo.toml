@@ -1,0 +1,32 @@
+[package]
+name = "discord-msg-kb"
+version = "0.1.0"
+authors = ["Robin Mauritz <robinmauritzrm@gmail.com>"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "^0.1.48"
+
+
+[dependencies]
+aho-corasick = "1.1.4"
+async-lock = "3.4.2"
+backon = { version = "1.6.0", features = ["tokio-sleep"] }
+clap = { version = "^4.5", features = ["derive"] }
+color-eyre = { version = "0.6.3", features = ["capture-spantrace"] }
+discord = { version = "0.1.0", path = "lib/discord" }
+dotenvy = "0.15.7"
+eyre = "0.6.12"
+fjall = "3.1.4"
+futures = "0.3.32"
+itertools = "0.14.0"
+linkify = "0.11.0"
+postcard = { version = "1.1.3", features = ["use-std"], default-features = false }
+reqwest = { version = "0.13.4", features = ["json"] }
+serde = { version = "1.0.228", features = ["derive"] }
+time = { version = "0.3.47", features = ["formatting"] }
+tokio = { version = "1.52.3", features = ["macros", "rt"] }
+tracing = "0.1.41"
+tracing-error = "0.2.1"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
