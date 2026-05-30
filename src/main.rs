@@ -31,7 +31,7 @@ fn get_key_id(kv: fjall::Guard) -> eyre::Result<u64> {
     Ok(u64::from_le_bytes(b_arr))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct DiscordMessage {
     // msg_id: ::discord::Snowflake,
     prev_msg_id: ::discord::Snowflake,
@@ -82,25 +82,59 @@ impl AppKvDb {
         })
     }
 
-    pub fn get_msg_context(&self, msg: DiscordMessage) -> Result<String> {
-        // let prev_msg = self.get(msg.prev_msg_id)?;
-        let channel_table = self.get_table(msg.channel_id.to_string())?;
+    pub fn set(&self, table: impl AsRef<str>, msg: DiscordMessage) -> Result<()> {
+        self.get_table(table)?.set(msg.id, msg.into())
+    }
 
-        let replies = if let Some(reply) = &msg.message_reference
+    pub fn set_raw_msg(&self, table: impl AsRef<str>, msg: &::discord::Message) -> Result<()> {
+        todo!()
+    }
+
+    pub fn get(
+        &self,
+        table: impl AsRef<str>,
+        id: impl Into<::discord::Snowflake>,
+    ) -> Result<Option<DiscordMessage>> {
+        self.get_table(table)?.get(id.into())
+    }
+
+    pub fn get_msg_chain(&self, msg: &DiscordMessage) -> Result<Vec<DiscordMessage>> {
+        let mut msg = msg.clone();
+        let mut chain: Vec<DiscordMessage> = vec![msg.clone()];
+
+        while let Some(reply) = &msg.message_reference
             && let Some(msg_id) = reply.message_id
         {
             let ch_table = if let Some(ch_id) = reply.channel_id {
                 self.get_table(ch_id.to_string())?
             } else {
-                channel_table
+                self.get_table(msg.channel_id.to_string())?
             };
 
-            ch_table.get(msg_id)?
-        } else {
-            None
-        };
+            if let Some(prev_msg) = ch_table.get(msg_id)? {
+                msg = prev_msg;
+                chain.push(msg.clone());
+            } else {
+                break;
+            }
+        }
 
-        Ok("".into())
+        Ok(chain)
+    }
+
+    pub fn get_msg_context(&self, msg: DiscordMessage) -> Result<String> {
+        let ch_table = self.get_table(msg.channel_id.to_string())?;
+        let prevmsg = ch_table.get(msg.prev_msg_id)?;
+
+        let prev_msgstr = prevmsg.map(|x| x.to_context_string());
+
+        let chain_msg = self.get_msg_chain(&msg)?;
+        let chain_msgstr = chain_msg
+            .iter()
+            .enumerate()
+            .map(|(i, x)| format!("{} {}", ">>".repeat(i), x.to_context_string()));
+
+        Ok(prev_msgstr.into_iter().chain(chain_msgstr).join("\n"))
     }
 }
 
@@ -134,35 +168,38 @@ async fn main() -> Result<(), Report> {
 
     let chan_id = MSGS[0];
 
-    let items = db.keyspace(&chan_id.to_string(), KeyspaceCreateOptions::default)?;
-
-    let latest_msgid = items.last_key_value().map(get_key_id).transpose()?;
-    let oldest_msgid = items.first_key_value().map(get_key_id).transpose()?;
+    let appkvid = AppKvDb { db };
 
     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
 
-    let mut lastmsg: Option<::discord::Snowflake> = oldest_msgid.map(|x| x.into());
+    let msgs = client.get_messages(chan_id, 100).await?;
 
-    loop {
-        let msgs = if let Some(id) = lastmsg {
-            client.get_messages_before(chan_id, id, 100).await?
-        } else {
-            client.get_messages(chan_id, 100).await?
-        };
-
-        if msgs.is_empty() {
-            break;
-        }
-
-        lastmsg = msgs.last().map(|m| m.id);
-
-        tracing::trace!(msgcount = msgs.len(), "Adding messages");
-
-        for msg in msgs {
-            let bytes = postcard::to_stdvec(&msg)?;
-            items.insert(msg.id.0.to_be_bytes(), bytes)?;
-        }
+    for m in msgs {
+        appkvid.set(chan_id.to_string(), m.into())?;
     }
 
-    Ok(())
+    // let mut lastmsg: Option<::discord::Snowflake> = oldest_msgid.map(|x| x.into());
+
+    // loop {
+    //     let msgs = if let Some(id) = lastmsg {
+    //         client.get_messages_before(chan_id, id, 100).await?
+    //     } else {
+    //         client.get_messages(chan_id, 100).await?
+    //     };
+
+    //     if msgs.is_empty() {
+    //         break;
+    //     }
+
+    //     lastmsg = msgs.last().map(|m| m.id);
+
+    //     tracing::trace!(msgcount = msgs.len(), "Adding messages");
+
+    //     for msg in msgs {
+    //         let bytes = postcard::to_stdvec(&msg)?;
+    //         items.insert(msg.id.0.to_be_bytes(), bytes)?;
+    //     }
+    // }
+
+    Ok(());
 }
