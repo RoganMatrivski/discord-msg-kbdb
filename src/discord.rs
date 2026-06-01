@@ -3,12 +3,11 @@
 // ---------------------------------------------------------------------------
 
 use std::time::Duration;
-use std::{future::Future, ops::Deref};
+use std::future::Future;
 
 use backon::{ExponentialBuilder, Retryable};
 use discord::{DiscordClient, HttpClient};
 use eyre::{eyre, Result};
-use fjall::Slice;
 
 /// A thin newtype so callers construct it with auth headers already set,
 /// then hand it to `DiscordClient::new`.
