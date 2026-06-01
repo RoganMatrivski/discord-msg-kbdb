@@ -3,6 +3,7 @@ use eyre::Result;
 use fjall::KeyspaceCreateOptions;
 use itertools::Itertools;
 
+#[derive(Clone)]
 pub struct AppKvDb {
     pub db: fjall::Database,
 }

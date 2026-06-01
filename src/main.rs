@@ -42,7 +42,7 @@ async fn main() -> Result<(), Report> {
     let appkvdb = AppKvDb { db };
 
     tracing::trace!("Initializing Discord client...");
-    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?, appkvdb.clone())?;
     tracing::trace!("Discord client initialized.");
 
     tracing::trace!("Accessing table for channel {}", chan_id);
