@@ -65,13 +65,14 @@ async fn main() -> Result<(), Report> {
         && !msgs.is_empty()
     {
         // Should be guaranteed from while guard clause
-        lastmsg = msgs.last().unwrap().id;
+        let last_id = msgs.last().unwrap().id;
 
-        let msgbefore = ::discord::utils::snowflake_to_utc_datetime(lastmsg)?;
+        let msgbefore = ::discord::utils::snowflake_to_utc_datetime(last_id)?;
         tracing::trace!(msgcount = msgs.len(), before = %msgbefore, "Adding messages");
         for m in msgs {
             chtable.set(m.id, m.into())?;
         }
+        lastmsg = last_id;
     }
 
     // if chtable.table.is_empty()? {
