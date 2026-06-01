@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use color_eyre::Report;
 
 #[derive(Parser)]
@@ -7,6 +7,21 @@ pub struct Args {
     /// Verbosity log
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Fetch messages from specified channels
+    Fetch {
+        /// Channel IDs to fetch
+        #[arg(value_parser = clap::value_parser!(u64))]
+        channel_ids: Vec<u64>,
+    },
+    /// Run embedding process
+    Embed,
 }
 
 const VERBOSE_LEVELS: &[&str] = &["info", "debug", "trace"];
