@@ -2,13 +2,13 @@
 // Reqwest implementation
 // ---------------------------------------------------------------------------
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::future::Future;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use backon::{ExponentialBuilder, Retryable};
 use crate::kv_db::AppKvDb;
-use discord::{DiscordClient, HttpClient};
-use eyre::{eyre, Result};
+use backon::{ExponentialBuilder, Retryable};
+use discord::{Channel, DiscordClient, HttpClient, User};
+use eyre::{Result, eyre};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -28,7 +28,7 @@ pub struct ReqwestHttpClient {
 impl ReqwestHttpClient {
     /// Build a client with a pre-set Authorization header.
     pub fn with_bearer_token(token: impl AsRef<str>, kv_db: AppKvDb) -> Result<Self> {
-        use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+        use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -98,17 +98,20 @@ impl HttpClient for ReqwestHttpClient {
 
         async move {
             let cache_table = "http_cache";
-            
+
             // Attempt to retrieve from cache
             if let Ok(table) = kv_db.get_table(cache_table) {
-                 if let Ok(Some(cached_bytes)) = table.table.get(url.as_bytes()) {
-                     if let Ok(cached) = postcard::from_bytes::<CachedResponse<T>>(&cached_bytes) {
-                         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-                         if now - cached.timestamp < ttl.as_secs() {
-                             return Ok(cached.data);
-                         }
-                     }
-                 }
+                if let Ok(Some(cached_bytes)) = table.table.get(url.as_bytes()) {
+                    if let Ok(cached) = postcard::from_bytes::<CachedResponse<T>>(&cached_bytes) {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        if now - cached.timestamp < ttl.as_secs() {
+                            return Ok(cached.data);
+                        }
+                    }
+                }
             }
 
             let request = || do_request::<T>(&client, &url);
@@ -143,13 +146,18 @@ impl HttpClient for ReqwestHttpClient {
                 .await?;
 
             // Store in cache
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
             let cached = CachedResponse {
                 data: result.clone(),
                 timestamp: now,
             };
             if let Ok(encoded) = postcard::to_stdvec(&cached) {
-                let _ = kv_db.get_table(cache_table).map(|t| t.table.insert(url.as_bytes(), encoded));
+                let _ = kv_db
+                    .get_table(cache_table)
+                    .map(|t| t.table.insert(url.as_bytes(), encoded));
             }
 
             Ok(result)
@@ -157,9 +165,29 @@ impl HttpClient for ReqwestHttpClient {
     }
 }
 
-pub fn get_client(token: impl AsRef<str>, kv_db: AppKvDb) -> Result<DiscordClient<ReqwestHttpClient>> {
+pub async fn get_user_name(
+    client: &DiscordClient<ReqwestHttpClient>,
+    user_id: u64,
+) -> Option<String> {
+    client.get_user(user_id).await.ok().map(|u| u.username)
+}
+
+pub async fn get_channel_name(
+    client: &DiscordClient<ReqwestHttpClient>,
+    channel_id: u64,
+) -> Option<String> {
+    client
+        .get_channel(channel_id)
+        .await
+        .ok()
+        .and_then(|c| c.name)
+}
+
+pub fn get_client(
+    token: impl AsRef<str>,
+    kv_db: AppKvDb,
+) -> Result<DiscordClient<ReqwestHttpClient>> {
     Ok(DiscordClient::new(ReqwestHttpClient::with_bearer_token(
-        token,
-        kv_db,
+        token, kv_db,
     )?))
 }

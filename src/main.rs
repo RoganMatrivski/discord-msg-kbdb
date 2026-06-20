@@ -73,17 +73,45 @@ async fn main() -> Result<(), Report> {
             }
         }
         init::Commands::Embed => {
-            // Placeholder: Implement embedding loop here
-            // Example usage of new extract_for_embedding:
-            /*
-            let extracts = extract::extract_for_embedding(
-                "some text",
-                |_| Box::pin(async { None }),
-                |_| Box::pin(async { None }),
-                |_| Box::pin(async { None }),
-            ).await;
-            */
-            todo!("Implement embedding loop");
+            // Iterate over all tables in the database (one per channel)
+            for ch_table_name in appkvdb.db.list_keyspace_names() {
+                let chtable = appkvdb.get_table(&ch_table_name)?;
+                tracing::info!("Embedding messages for channel: {}", ch_table_name);
+
+                for msg_result in chtable {
+                    let msg = msg_result?;
+                    let ctx_str = appkvdb.get_msg_context(&msg)?;
+
+                    // Use the new async extraction with JIT fetching
+                    let client_ref = &client;
+                    let extracts = extract::extract_for_embedding(
+                        &ctx_str,
+                        |user_id| {
+                            let client = client_ref.clone();
+                            Box::pin(async move { discord::get_user_name(&client, user_id).await })
+                        },
+                        |channel_id| {
+                            let client = client_ref.clone();
+                            Box::pin(
+                                async move { discord::get_channel_name(&client, channel_id).await },
+                            )
+                        },
+                        |_role_id| Box::pin(async { None }), // Roles not implemented yet
+                    )
+                    .await;
+
+                    // Now we have the processed text and metadata:
+                    // extracts.embedding_text
+                    // extracts.emoji_names
+                    // etc.
+
+                    // TODO:
+                    // 1. Generate embedding vector
+                    // 2. Store in LanceDB
+
+                    tracing::debug!(msg_id = %msg.id, "Processed message for embedding");
+                }
+            }
         }
     }
 
