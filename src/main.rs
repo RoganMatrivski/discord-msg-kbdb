@@ -9,6 +9,7 @@ mod init;
 mod kv_db;
 mod models;
 
+use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use kv_db::AppKvDb;
 
 // Avoid musl's default allocator due to lackluster performance
@@ -73,6 +74,12 @@ async fn main() -> Result<(), Report> {
             }
         }
         init::Commands::Embed => {
+            let mut model = TextEmbedding::try_new(
+                TextInitOptions::new(EmbeddingModel::BGESmallENV15)
+                    .with_show_download_progress(true),
+            )
+            .map_err(|e| eyre::eyre!(e))?;
+
             // Iterate over all tables in the database (one per channel)
             for ch_table_name in appkvdb.db.list_keyspace_names() {
                 let chtable = appkvdb.get_table(&ch_table_name)?;
@@ -100,13 +107,18 @@ async fn main() -> Result<(), Report> {
                     )
                     .await;
 
-                    // Now we have the processed text and metadata:
+                    let embedding = model
+                        .embed(vec![extracts.embedding_text], None)
+                        .map_err(|e| eyre::eyre!(e))?
+                        .pop()
+                        .unwrap();
+
+                    // Now we have the processed text, metadata, and the embedding vector
                     // extracts.embedding_text
                     // extracts.emoji_names
-                    // etc.
+                    // embedding // Vec<f32>
 
                     // TODO:
-                    // 1. Generate embedding vector
                     // 2. Store in LanceDB
 
                     tracing::debug!(msg_id = %msg.id, "Processed message for embedding");

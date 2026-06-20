@@ -18,6 +18,7 @@ color-eyre = { version = "0.6.3", features = ["capture-spantrace"] }
 discord = { version = "0.1.0", path = "lib/discord" }
 dotenvy = "0.15.7"
 eyre = "0.6.12"
+fastembed = { version = "5.17.2", default-features = false, features = ["hf-hub", "hf-hub-native-tls", "image-models", "ort-download-binaries-native-tls"] }
 fjall = "3.1.4"
 futures = "0.3.32"
 itertools = "0.14.0"
