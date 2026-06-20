@@ -72,7 +72,19 @@ async fn main() -> Result<(), Report> {
                 }
             }
         }
-        init::Commands::Embed => todo!(),
+        init::Commands::Embed => {
+            // Placeholder: Implement embedding loop here
+            // Example usage of new extract_for_embedding:
+            /*
+            let extracts = extract::extract_for_embedding(
+                "some text",
+                |_| Box::pin(async { None }),
+                |_| Box::pin(async { None }),
+                |_| Box::pin(async { None }),
+            ).await;
+            */
+            todo!("Implement embedding loop");
+        }
     }
 
     // if chtable.table.is_empty()? {

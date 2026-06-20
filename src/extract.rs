@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -11,9 +12,7 @@ static CODE_BLOCKS: LazyLock<Regex> =
 static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*|__|~~|\|\|").unwrap());
 
 pub struct ExtractedMessage {
-    /// Final text ready for embedding
     pub embedding_text: String,
-    /// Raw extracted data if you want to store/index separately
     pub emoji_names: Vec<String>,
     pub mentioned_user_ids: Vec<u64>,
     pub mentioned_channel_ids: Vec<u64>,
@@ -22,12 +21,11 @@ pub struct ExtractedMessage {
     pub code_languages: Vec<String>,
 }
 
-pub fn extract_for_embedding(
+pub async fn extract_for_embedding(
     text: &str,
-    // Pass resolved names if you have them, e.g. from your message cache
-    resolve_user: impl Fn(u64) -> Option<String>,
-    resolve_channel: impl Fn(u64) -> Option<String>,
-    resolve_role: impl Fn(u64) -> Option<String>,
+    resolve_user: impl Fn(u64) -> BoxFuture<'static, Option<String>>,
+    resolve_channel: impl Fn(u64) -> BoxFuture<'static, Option<String>>,
+    resolve_role: impl Fn(u64) -> BoxFuture<'static, Option<String>>,
 ) -> ExtractedMessage {
     let mut emoji_names = vec![];
     let mut mentioned_user_ids = vec![];
@@ -36,66 +34,77 @@ pub fn extract_for_embedding(
     let mut urls = vec![];
     let mut code_languages = vec![];
 
-    // Replace custom emoji with their name
-    let text = CUSTOM_EMOJI.replace_all(text, |caps: &regex::Captures| {
-        let name = caps[1].to_string();
-        emoji_names.push(name.clone());
-        format!(":{name}:")
-    });
+    let mut text = text.to_string();
 
-    // Replace user mentions with resolved name or generic placeholder
-    let text = MENTIONS.replace_all(&text, |caps: &regex::Captures| {
-        let id: u64 = caps[0]
+    // Custom emoji
+    for cap in CUSTOM_EMOJI.captures_iter(&text.clone()) {
+        emoji_names.push(cap[1].to_string());
+    }
+    text = CUSTOM_EMOJI.replace_all(&text, ":$1:").to_string();
+
+    // User mentions
+    for cap in MENTIONS.captures_iter(&text.clone()) {
+        let id: u64 = cap[0]
             .trim_matches(|c| c == '<' || c == '@' || c == '!' || c == '>')
             .parse()
             .unwrap_or(0);
         mentioned_user_ids.push(id);
-        resolve_user(id)
-            .map(|name| format!("@{name}"))
-            .unwrap_or_else(|| "@user".to_string())
-    });
 
-    // Replace channel mentions with resolved name
-    let text = CHANNEL_MENTIONS.replace_all(&text, |caps: &regex::Captures| {
-        let id: u64 = caps[0]
+        let name = resolve_user(id)
+            .await
+            .map(|n| format!("@{n}"))
+            .unwrap_or_else(|| "@user".to_string());
+
+        text = text.replacen(&cap[0], &name, 1);
+    }
+
+    // Channel mentions
+    for cap in CHANNEL_MENTIONS.captures_iter(&text.clone()) {
+        let id: u64 = cap[0]
             .trim_matches(|c| c == '<' || c == '#' || c == '>')
             .parse()
             .unwrap_or(0);
         mentioned_channel_ids.push(id);
-        resolve_channel(id)
-            .map(|name| format!("#{name}"))
-            .unwrap_or_else(|| "#channel".to_string())
-    });
 
-    // Replace role mentions with resolved name
-    let text = ROLE_MENTIONS.replace_all(&text, |caps: &regex::Captures| {
-        let id: u64 = caps[0]
+        let name = resolve_channel(id)
+            .await
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| "#channel".to_string());
+
+        text = text.replacen(&cap[0], &name, 1);
+    }
+
+    // Role mentions
+    for cap in ROLE_MENTIONS.captures_iter(&text.clone()) {
+        let id: u64 = cap[0]
             .trim_matches(|c| c == '<' || c == '@' || c == '&' || c == '>')
             .parse()
             .unwrap_or(0);
         mentioned_role_ids.push(id);
-        resolve_role(id)
-            .map(|name| format!("@{name}"))
-            .unwrap_or_else(|| "@role".to_string())
-    });
 
-    // Replace URLs with just the domain (keeps semantic signal, drops noise)
-    let text = URLS.replace_all(&text, |caps: &regex::Captures| {
-        let full = caps[0].to_string();
-        let domain = caps[1].to_string();
-        urls.push(full);
-        format!("[{domain}]")
-    });
+        let name = resolve_role(id)
+            .await
+            .map(|n| format!("@{n}"))
+            .unwrap_or_else(|| "@role".to_string());
 
-    // Replace code blocks with language tag if present
-    let text = CODE_BLOCKS.replace_all(&text, |caps: &regex::Captures| {
-        let lang = caps.get(1).map(|m| m.as_str()).unwrap_or("code");
+        text = text.replacen(&cap[0], &name, 1);
+    }
+
+    // URLs
+    for cap in URLS.captures_iter(&text.clone()) {
+        urls.push(cap[0].to_string());
+        text = text.replacen(&cap[0], &format!("[{}]", &cap[1]), 1);
+    }
+
+    // Code blocks
+    for cap in CODE_BLOCKS.captures_iter(&text.clone()) {
+        let lang = cap.get(1).map(|m| m.as_str()).unwrap_or("code");
         code_languages.push(lang.to_string());
-        format!("[{lang} code]")
-    });
+        text = text.replacen(&cap[0], &format!("[{lang} code]"), 1);
+    }
 
-    // Strip markdown formatting markers, keep the text
-    let text = MARKDOWN.replace_all(&text, "");
+    // Markdown
+    text = MARKDOWN.replace_all(&text, "").to_string();
 
     ExtractedMessage {
         embedding_text: text.trim().to_string(),
