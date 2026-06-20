@@ -32,3 +32,21 @@ impl From<discord::Message> for DiscordMessage {
         Self { msg }
     }
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StoredMessage {
+    pub id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub author_name: String,
+    pub content: String,
+    pub embedding_text: String,
+    pub vector: Vec<f32>,
+    pub emoji_names: Vec<String>,
+    pub mentioned_user_ids: Vec<u64>,
+    pub mentioned_channel_ids: Vec<u64>,
+    pub mentioned_role_ids: Vec<u64>,
+    pub urls: Vec<String>,
+    pub code_languages: Vec<String>,
+    pub timestamp_ms: i64,
+}

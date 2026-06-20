@@ -2082,6 +2082,8 @@ name = "discord-msg-kb"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "arrow-array",
+ "arrow-schema",
  "async-lock",
  "backon",
  "clap",

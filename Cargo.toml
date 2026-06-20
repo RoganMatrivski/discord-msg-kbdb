@@ -11,6 +11,9 @@ mimalloc = "^0.1.48"
 
 [dependencies]
 aho-corasick = "1.1.4"
+# arrow = "59.0.0"
+arrow-array = "58"
+arrow-schema = "58"
 async-lock = "3.4.2"
 backon = { version = "1.6.0", features = ["tokio-sleep"] }
 clap = { version = "^4.5", features = ["derive"] }
