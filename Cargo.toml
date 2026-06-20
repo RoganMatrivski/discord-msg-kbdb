@@ -24,6 +24,7 @@ eyre = "0.6.12"
 fastembed = { version = "5.17.2", default-features = false, features = ["hf-hub", "hf-hub-native-tls", "image-models", "ort-download-binaries-native-tls"] }
 fjall = "3.1.4"
 futures = "0.3.32"
+indicatif = "0.18.4"
 itertools = "0.14.0"
 lancedb = "0.30.0"
 linkify = "0.11.0"
@@ -36,6 +37,12 @@ tokio = { version = "1.52.3", features = ["macros", "rt"] }
 tracing = "0.1.41"
 tracing-error = "0.2.1"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.12", features = ["directml"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "2.0.0-rc.12", features = ["webgpu"] }
 
 [profile.dev]
 debug = "line-tables-only"

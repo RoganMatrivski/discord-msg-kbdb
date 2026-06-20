@@ -1,12 +1,76 @@
 use arrow_array::RecordBatch;
 use arrow_array::builder::{Float32Builder, ListBuilder};
-use arrow_array::{ArrayRef, Int64Array, StringArray, UInt64Array};
+use arrow_array::{Array, ArrayRef, Int64Array, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use color_eyre::Report;
 use eyre::Result;
+use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use fjall::Database;
+use indicatif::{ProgressBar, ProgressStyle};
+use kv_db::AppKvDb;
 use lancedb::table::Table;
 use std::sync::Arc;
+
+mod discord;
+mod extract;
+mod init;
+mod kv_db;
+mod models;
+
+/// Embedding acceleration backend. Defaults to CPU; wire this up to a CLI
+/// flag / env var to let the user opt into GPU acceleration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Accel {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+/// Builds the execution-provider list for the given acceleration choice.
+///
+/// `ort` registers EPs in the order given and falls back automatically:
+/// if an EP doesn't support an op (or fails to register at all), it falls
+/// through to the next one in the list, and finally to plain CPU if every
+/// GPU EP fails. So we just put the GPU EP first (when requested) and let
+/// `ort` handle the fallback — no need to hard-branch on success/failure.
+///
+/// - Linux: WebGPU (backs onto Vulkan/OpenGL via Mesa) first, then CPU.
+/// - Windows: DirectML first, then CPU.
+/// - `Accel::Cpu` / unsupported OS: empty list -> CPU only.
+fn execution_providers_for(
+    accel: Accel,
+) -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
+    let mut providers = Vec::new();
+
+    if accel == Accel::Gpu {
+        #[cfg(target_os = "linux")]
+        {
+            use ort::ep::WebGPU;
+            tracing::info!("GPU acceleration requested: trying WebGPU execution provider (Linux)");
+            providers.push(WebGPU::default().into());
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use ort::ep::DirectML;
+            tracing::info!(
+                "GPU acceleration requested: trying DirectML execution provider (Windows)"
+            );
+            providers.push(DirectML::default().into());
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            tracing::warn!(
+                "GPU acceleration requested but no execution provider is wired up for this OS; using CPU"
+            );
+        }
+    }
+
+    // No explicit CPU EP needed here: ort falls back to CPU automatically
+    // for any op/EP the list above doesn't cover.
+    providers
+}
 
 async fn add_batch_to_table(table: &Table, msgs: Vec<models::StoredMessage>) -> Result<(), Report> {
     let id_array = UInt64Array::from_iter(msgs.iter().map(|m| m.id));
@@ -61,14 +125,36 @@ async fn add_batch_to_table(table: &Table, msgs: Vec<models::StoredMessage>) -> 
     Ok(())
 }
 
-mod discord;
-mod extract;
-mod init;
-mod kv_db;
-mod models;
+async fn get_max_embedded_id(table: &Table, channel_id: u64) -> Result<Option<u64>, Report> {
+    use futures::TryStreamExt;
+    use lancedb::query::{ExecutableQuery, QueryBase, Select};
 
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
-use kv_db::AppKvDb;
+    let mut stream = table
+        .query()
+        .only_if(format!("channel_id = {channel_id}"))
+        .select(Select::columns(&["id"]))
+        .execute()
+        .await?;
+
+    let mut max_id: Option<u64> = None;
+    while let Some(record_batch) = stream.try_next().await? {
+        let id_col = record_batch
+            .column_by_name("id")
+            .ok_or_else(|| eyre::eyre!("query result missing 'id' column"))?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| eyre::eyre!("'id' column was not UInt64"))?;
+
+        for i in 0..id_col.len() {
+            if id_col.is_valid(i) {
+                let v = id_col.value(i);
+                max_id = Some(max_id.map_or(v, |m| m.max(v)));
+            }
+        }
+    }
+
+    Ok(max_id)
+}
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -132,8 +218,12 @@ async fn main() -> Result<(), Report> {
             }
         }
         init::Commands::Embed => {
+            // Default to CPU; this is a placeholder until wired to a CLI flag / env var.
+            let accel = Accel::Cpu;
+
             let mut model = TextEmbedding::try_new(
                 TextInitOptions::new(EmbeddingModel::BGESmallENV15)
+                    .with_execution_providers(execution_providers_for(accel))
                     .with_show_download_progress(true),
             )
             .map_err(|e| eyre::eyre!(e))?;
@@ -155,7 +245,7 @@ async fn main() -> Result<(), Report> {
 
             tracing::info!("Connecting to LanceDB...");
             let lancedb = lancedb::connect("./tmp/lancedb").execute().await?;
-            let mut table = match lancedb.open_table("messages").execute().await {
+            let table = match lancedb.open_table("messages").execute().await {
                 Ok(t) => t,
                 Err(_) => {
                     // Initialize with first batch if table is empty
@@ -169,13 +259,98 @@ async fn main() -> Result<(), Report> {
             let mut batch = Vec::new();
             let batch_size = 500;
 
-            // Iterate over all tables in the database (one per channel)
-            for ch_table_name in appkvdb.db.list_keyspace_names() {
-                let chtable = appkvdb.get_table(&ch_table_name)?;
-                tracing::info!("Embedding messages for channel: {}", ch_table_name);
+            let channel_names: Vec<String> = appkvdb
+                .db
+                .list_keyspace_names()
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
+            tracing::info!(
+                channel_count = channel_names.len(),
+                "Found channels to embed"
+            );
 
+            let mut total_embedded: u64 = 0;
+            let mut total_flushed: u64 = 0;
+            let overall_start = std::time::Instant::now();
+
+            // Iterate over all tables in the database (one per channel)
+            for (ch_idx, ch_table_name) in channel_names.iter().enumerate() {
+                let chtable = appkvdb.get_table(ch_table_name)?;
+                let ch_total = chtable.len() as u64;
+
+                let channel_id: u64 = ch_table_name.parse().map_err(|e| {
+                    eyre::eyre!(
+                        "channel table name {ch_table_name:?} isn't a valid channel id: {e}"
+                    )
+                })?;
+
+                // Resume support: skip messages we've already embedded for this
+                // channel (snowflake ids are monotonically increasing, and the
+                // kv table iterates in ascending key order), so an aborted run
+                // doesn't redo embedding work it already finished.
+                let resume_after_id = get_max_embedded_id(&table, channel_id).await?;
+                let ch_skip_estimate = resume_after_id
+                    .map(|id| chtable.count_up_to(::discord::Snowflake(id)) as u64)
+                    .unwrap_or(0);
+
+                tracing::info!(
+                    channel = %ch_table_name,
+                    channel_index = ch_idx + 1,
+                    channel_total = channel_names.len(),
+                    message_count = ch_total,
+                    resume_after_id,
+                    skip_estimate = ch_skip_estimate,
+                    "Embedding messages for channel"
+                );
+
+                if ch_skip_estimate > 0 {
+                    tracing::info!(
+                        channel = %ch_table_name,
+                        skip_estimate = ch_skip_estimate,
+                        resume_after_id,
+                        "Resuming: skipping already-embedded messages for this channel"
+                    );
+                }
+
+                let pb = ProgressBar::new(ch_total);
+                pb.set_style(
+                    ProgressStyle::with_template(
+                        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({per_sec}, eta {eta}) {msg}",
+                    )
+                    .unwrap()
+                    .progress_chars("#>-"),
+                );
+                pb.enable_steady_tick(std::time::Duration::from_millis(120));
+                pb.set_message(format!(
+                    "channel {ch_table_name} ({}/{})",
+                    ch_idx + 1,
+                    channel_names.len()
+                ));
+
+                let mut ch_msg_count: u64 = 0;
+                let mut ch_skipped_count: u64 = 0;
+                let mut logged_skip_done = false;
                 for msg_result in chtable {
                     let msg = msg_result?;
+
+                    if let Some(resume_id) = resume_after_id
+                        && msg.id.0 <= resume_id
+                    {
+                        ch_skipped_count += 1;
+                        pb.set_position(ch_skipped_count);
+                        continue;
+                    }
+
+                    if resume_after_id.is_some() && !logged_skip_done {
+                        logged_skip_done = true;
+                        tracing::info!(
+                            channel = %ch_table_name,
+                            skipped_count = ch_skipped_count,
+                            "Finished skipping already-embedded messages, resuming embedding"
+                        );
+                    }
+
                     let ctx_str = appkvdb.get_msg_context(&msg)?;
 
                     // Use the new async extraction with JIT fetching
@@ -202,6 +377,16 @@ async fn main() -> Result<(), Report> {
                         .pop()
                         .unwrap();
 
+                    ch_msg_count += 1;
+                    total_embedded += 1;
+                    pb.set_position(ch_skipped_count + ch_msg_count);
+                    tracing::trace!(
+                        channel = %ch_table_name,
+                        msg_id = msg.id.0,
+                        total_embedded,
+                        "Embedded message"
+                    );
+
                     batch.push(models::StoredMessage {
                         id: msg.id.0,
                         channel_id: msg.channel_id.0,
@@ -220,17 +405,54 @@ async fn main() -> Result<(), Report> {
                     });
 
                     if batch.len() >= batch_size {
-                        tracing::info!("Flushing batch of {} messages...", batch.len());
+                        tracing::info!(
+                            channel = %ch_table_name,
+                            batch_len = batch.len(),
+                            total_flushed = total_flushed + batch.len() as u64,
+                            "Flushing batch to LanceDB"
+                        );
+                        pb.set_message(format!(
+                            "channel {ch_table_name} ({}/{}) - flushing batch",
+                            ch_idx + 1,
+                            channel_names.len()
+                        ));
                         add_batch_to_table(&table, batch.clone()).await?;
+                        total_flushed += batch.len() as u64;
                         batch.clear();
+                        pb.set_message(format!(
+                            "channel {ch_table_name} ({}/{})",
+                            ch_idx + 1,
+                            channel_names.len()
+                        ));
                     }
                 }
+
+                pb.finish_with_message(format!(
+                    "channel {ch_table_name} done ({ch_msg_count} embedded, {ch_skipped_count} skipped)"
+                ));
+                tracing::info!(
+                    channel = %ch_table_name,
+                    channel_index = ch_idx + 1,
+                    channel_total = channel_names.len(),
+                    embedded_count = ch_msg_count,
+                    skipped_count = ch_skipped_count,
+                    "Finished embedding channel"
+                );
             }
 
             if !batch.is_empty() {
-                tracing::info!("Flushing final batch of {} messages...", batch.len());
+                let final_batch_len = batch.len() as u64;
+                tracing::info!("Flushing final batch of {} messages...", final_batch_len);
                 add_batch_to_table(&table, batch).await?;
+                total_flushed += final_batch_len;
             }
+
+            tracing::info!(
+                total_embedded,
+                total_flushed,
+                elapsed_secs = overall_start.elapsed().as_secs_f64(),
+                "Embedding process complete"
+            );
         }
     }
 

@@ -192,6 +192,25 @@ impl AppKvTable {
         self.table.insert(key.0.to_be_bytes(), bytes)?;
         Ok(())
     }
+
+    /// Number of entries in this table.
+    ///
+    /// Note: fjall doesn't track a cheap O(1) count, so this walks the raw
+    /// keyspace iterator (no value deserialization) to count entries. It's
+    /// O(n) but avoids the cost of decoding each `DiscordMessage`.
+    pub fn len(&self) -> usize {
+        self.table.iter().count()
+    }
+
+    /// Number of entries with key <= `key`. Cheap: walks the raw range
+    /// without deserializing values, like `len()`.
+    pub fn count_up_to(&self, key: discord::Snowflake) -> usize {
+        self.table.range(..=key.0.to_be_bytes()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 pub struct AppKvTableIter {
