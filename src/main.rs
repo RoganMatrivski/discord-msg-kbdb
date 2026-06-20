@@ -17,27 +17,15 @@ use kv_db::AppKvDb;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// Channel IDs for future use
-const MSGS: [u64; 6] = [
-    1197179023961378856,
-    832407655440056381,
-    787897571795927040,
-    1101854821117599887,
-    1101898996726902946,
-    1287596943140196374,
-];
-
 #[tracing::instrument]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Report> {
-    init::initialize()?;
+    let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
     tracing::trace!("Opening database at ./tmp/db/...");
     let db = Database::builder("./tmp/db/").open()?;
     tracing::trace!("Database opened.");
-
-    let chan_id = MSGS[1];
 
     let appkvdb = AppKvDb { db };
 
@@ -45,34 +33,46 @@ async fn main() -> Result<(), Report> {
     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?, appkvdb.clone())?;
     tracing::trace!("Discord client initialized.");
 
-    tracing::trace!("Accessing table for channel {}", chan_id);
-    let chtable = appkvdb.get_table(chan_id.to_string())?;
-    tracing::trace!("Table accessed.");
+    match args.command {
+        init::Commands::Fetch { channel_ids } => {
+            for chan_id in channel_ids {
+                tracing::trace!("Accessing table for channel {}", chan_id);
+                let chtable = appkvdb.get_table(chan_id.to_string())?;
+                tracing::trace!("Table accessed.");
 
-    tracing::trace!("Determining last message ID...");
-    let mut lastmsg =
-        chtable
-            .get_oldest()?
-            .map(|o| o.id)
-            .unwrap_or(::discord::utils::unix_ms_to_snowflake(
-                std::time::UNIX_EPOCH.elapsed()?.as_millis() as i64,
-                0,
-                0,
-            )?);
-    tracing::trace!("Last message ID determined: {}", lastmsg);
+                let ch_info = client.get_channel(chan_id).await?;
+                let g_info = futures::future::OptionFuture::from(
+                    ch_info.guild_id.map(|x| client.get_guild(x)),
+                )
+                .await
+                .transpose()?;
 
-    while let msgs = client.get_messages_before(chan_id, lastmsg, 100).await?
-        && !msgs.is_empty()
-    {
-        // Should be guaranteed from while guard clause
-        let last_id = msgs.last().unwrap().id;
+                tracing::trace!("Determining last message ID...");
+                let mut lastmsg = chtable.get_oldest()?.map(|o| o.id).unwrap_or(
+                    ::discord::utils::unix_ms_to_snowflake(
+                        std::time::UNIX_EPOCH.elapsed()?.as_millis() as i64,
+                        0,
+                        0,
+                    )?,
+                );
+                tracing::trace!("Last message ID determined: {}", lastmsg);
 
-        let msgbefore = ::discord::utils::snowflake_to_utc_datetime(last_id)?;
-        tracing::trace!(msgcount = msgs.len(), before = %msgbefore, "Adding messages");
-        for m in msgs {
-            chtable.set(m.id, m.into())?;
+                while let msgs = client.get_messages_before(chan_id, lastmsg, 100).await?
+                    && !msgs.is_empty()
+                {
+                    // Should be guaranteed from while guard clause
+                    let last_id = msgs.last().unwrap().id;
+
+                    let msgbefore = ::discord::utils::snowflake_to_utc_datetime(last_id)?;
+                    tracing::trace!(msgcount = msgs.len(), before = %msgbefore, "Adding messages");
+                    for m in msgs {
+                        chtable.set(m.id, m.into())?;
+                    }
+                    lastmsg = last_id;
+                }
+            }
         }
-        lastmsg = last_id;
+        init::Commands::Embed => todo!(),
     }
 
     // if chtable.table.is_empty()? {
