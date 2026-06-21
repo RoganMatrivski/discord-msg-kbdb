@@ -299,14 +299,20 @@ async fn main() -> Result<(), Report> {
             };
 
             let mut batch = Vec::new();
-            let batch_size = 256;
+            let batch_size: usize = std::env::var("BATCH_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256);
 
             // Embedding sub-batch: how many texts go into a single
             // model.embed() call. Separate from `batch_size` (the LanceDB
             // write batch) since the optimal size for each differs —
             // embedding wants smallish batches that fit comfortably in
             // memory/compute, LanceDB writes are cheap to make larger.
-            let embed_batch_size: usize = 32;
+            let embed_batch_size: usize = std::env::var("EMBED_BATCH_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32);
             let mut pending: Vec<models::StoredMessage> = Vec::new();
             let mut pending_texts: Vec<String> = Vec::new();
 
