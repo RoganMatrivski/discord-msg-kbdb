@@ -199,6 +199,13 @@ async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
+    let cachedir = directories::ProjectDirs::from("com.github", "roganmatrivski", "discord-msg-kb")
+        .and_then(|proj| Some(proj.cache_dir().to_path_buf()))
+        .or_else(|| {
+            directories::BaseDirs::new().map(|base| base.cache_dir().join("discord-msg-kb"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb"));
+
     tracing::trace!("Opening database at ./tmp/db/...");
     let db = Database::builder("./tmp/db/").open()?;
     tracing::trace!("Database opened.");
@@ -254,6 +261,7 @@ async fn main() -> Result<(), Report> {
 
             let mut model = TextEmbedding::try_new(
                 TextInitOptions::new(EmbeddingModel::BGESmallENV15)
+                    .with_cache_dir(cachedir.clone())
                     .with_execution_providers(execution_providers_for(accel))
                     .with_show_download_progress(true),
             )
