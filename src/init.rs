@@ -62,7 +62,7 @@ pub fn initialize() -> Result<Args, Report> {
         .add_directive(format!("{}={}", pkg_name!(), crate_level).parse().unwrap());
 
     let fmt_layer = fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(|| crate::MPB.mpb_writer())
         .with_level(true)
         .with_thread_ids(args.verbose > 1)
         .with_thread_names(args.verbose > 2);
