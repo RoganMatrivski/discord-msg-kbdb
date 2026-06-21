@@ -75,6 +75,31 @@ fn execution_providers_for(
     providers
 }
 
+/// Runs `model.embed()` once over all of `pending_texts` (instead of once
+/// per message) and writes the resulting vectors back into `pending` in
+/// order. Batching like this is the single biggest embedding throughput
+/// win — small per-call overhead (kernel launches, attention setup) is
+/// amortized across many texts instead of paid per message.
+fn embed_pending(
+    model: &mut TextEmbedding,
+    pending: &mut [models::StoredMessage],
+    pending_texts: &mut Vec<String>,
+) -> Result<(), Report> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let embeddings = model
+        .embed(std::mem::take(pending_texts), None)
+        .map_err(|e| eyre::eyre!(e))?;
+
+    for (m, emb) in pending.iter_mut().zip(embeddings) {
+        m.vector = emb;
+    }
+
+    Ok(())
+}
+
 async fn add_batch_to_table(table: &Table, msgs: Vec<models::StoredMessage>) -> Result<(), Report> {
     let id_array = UInt64Array::from_iter(msgs.iter().map(|m| m.id));
     let channel_id_array = UInt64Array::from_iter(msgs.iter().map(|m| m.channel_id));
@@ -266,7 +291,16 @@ async fn main() -> Result<(), Report> {
             };
 
             let mut batch = Vec::new();
-            let batch_size = 500;
+            let batch_size = 256;
+
+            // Embedding sub-batch: how many texts go into a single
+            // model.embed() call. Separate from `batch_size` (the LanceDB
+            // write batch) since the optimal size for each differs —
+            // embedding wants smallish batches that fit comfortably in
+            // memory/compute, LanceDB writes are cheap to make larger.
+            let embed_batch_size: usize = 32;
+            let mut pending: Vec<models::StoredMessage> = Vec::new();
+            let mut pending_texts: Vec<String> = Vec::new();
 
             let channel_names: Vec<String> = appkvdb
                 .db
@@ -380,30 +414,15 @@ async fn main() -> Result<(), Report> {
                     )
                     .await;
 
-                    let embedding = model
-                        .embed(vec![extracts.embedding_text.clone()], None)
-                        .map_err(|e| eyre::eyre!(e))?
-                        .pop()
-                        .unwrap();
-
-                    ch_msg_count += 1;
-                    total_embedded += 1;
-                    pb.set_position(ch_skipped_count + ch_msg_count);
-                    tracing::trace!(
-                        channel = %ch_table_name,
-                        msg_id = msg.id.0,
-                        total_embedded,
-                        "Embedded message"
-                    );
-
-                    batch.push(models::StoredMessage {
+                    pending_texts.push(extracts.embedding_text.clone());
+                    pending.push(models::StoredMessage {
                         id: msg.id.0,
                         channel_id: msg.channel_id.0,
                         author_id: msg.author.id.0,
                         author_name: msg.author.username.clone(),
                         content: msg.content.clone(),
                         embedding_text: extracts.embedding_text,
-                        vector: embedding,
+                        vector: Vec::new(), // filled in by embed_pending below
                         emoji_names: extracts.emoji_names,
                         mentioned_user_ids: extracts.mentioned_user_ids,
                         mentioned_channel_ids: extracts.mentioned_channel_ids,
@@ -413,11 +432,28 @@ async fn main() -> Result<(), Report> {
                         timestamp_ms: msg.timestamp()?.unix_timestamp_nanos() as i64 / 1_000_000,
                     });
 
+                    if pending.len() >= embed_batch_size {
+                        let embedded_now = pending.len() as u64;
+                        embed_pending(&mut model, &mut pending, &mut pending_texts)?;
+                        batch.append(&mut pending);
+
+                        ch_msg_count += embedded_now;
+                        total_embedded += embedded_now;
+                        pb.set_position(ch_skipped_count + ch_msg_count);
+                        tracing::trace!(
+                            channel = %ch_table_name,
+                            embedded_now,
+                            total_embedded,
+                            "Embedded sub-batch"
+                        );
+                    }
+
                     if batch.len() >= batch_size {
+                        let flush_len = batch.len() as u64;
                         tracing::info!(
                             channel = %ch_table_name,
-                            batch_len = batch.len(),
-                            total_flushed = total_flushed + batch.len() as u64,
+                            batch_len = flush_len,
+                            total_flushed = total_flushed + flush_len,
                             "Flushing batch to LanceDB"
                         );
                         pb.set_message(format!(
@@ -425,15 +461,27 @@ async fn main() -> Result<(), Report> {
                             ch_idx + 1,
                             channel_names.len()
                         ));
-                        add_batch_to_table(&table, batch.clone()).await?;
-                        total_flushed += batch.len() as u64;
-                        batch.clear();
+                        let flush_batch = std::mem::take(&mut batch);
+                        add_batch_to_table(&table, flush_batch).await?;
+                        total_flushed += flush_len;
                         pb.set_message(format!(
                             "channel {ch_table_name} ({}/{})",
                             ch_idx + 1,
                             channel_names.len()
                         ));
                     }
+                }
+
+                // Flush any leftover partial sub-batch so it isn't carried
+                // (or dropped) past the end of this channel's loop.
+                if !pending.is_empty() {
+                    let embedded_now = pending.len() as u64;
+                    embed_pending(&mut model, &mut pending, &mut pending_texts)?;
+                    batch.append(&mut pending);
+
+                    ch_msg_count += embedded_now;
+                    total_embedded += embedded_now;
+                    pb.set_position(ch_skipped_count + ch_msg_count);
                 }
 
                 pb.finish_with_message(format!(
