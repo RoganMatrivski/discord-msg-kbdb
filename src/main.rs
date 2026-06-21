@@ -9,7 +9,10 @@ use fjall::Database;
 use indicatif::{ProgressBar, ProgressStyle};
 use kv_db::AppKvDb;
 use lancedb::table::Table;
-use std::sync::Arc;
+use std::io::Stderr;
+use std::sync::{Arc, LazyLock};
+
+use crate::init::ProgressBarLogWriter;
 
 mod discord;
 mod extract;
@@ -162,6 +165,9 @@ async fn get_max_embedded_id(table: &Table, channel_id: u64) -> Result<Option<u6
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+pub static MPB: LazyLock<ProgressBarLogWriter<Stderr>> =
+    LazyLock::new(|| ProgressBarLogWriter::default());
+
 #[tracing::instrument]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Report> {
@@ -217,9 +223,9 @@ async fn main() -> Result<(), Report> {
                 }
             }
         }
-        init::Commands::Embed => {
+        init::Commands::Embed { accel } => {
             // Default to CPU; this is a placeholder until wired to a CLI flag / env var.
-            let accel = Accel::Cpu;
+            let accel = if accel { Accel::Gpu } else { Accel::Cpu };
 
             let mut model = TextEmbedding::try_new(
                 TextInitOptions::new(EmbeddingModel::BGESmallENV15)
@@ -244,7 +250,10 @@ async fn main() -> Result<(), Report> {
             ]));
 
             tracing::info!("Connecting to LanceDB...");
-            let lancedb = lancedb::connect("./tmp/lancedb").execute().await?;
+            let azure_path = std::env::var("AZURE_STORAGE_PATH").unwrap_or("default".into());
+            tracing::debug!("Using Azure path {azure_path}");
+            let connstr = format!("az://{azure_path}");
+            let lancedb = lancedb::connect(&connstr).execute().await?;
             let table = match lancedb.open_table("messages").execute().await {
                 Ok(t) => t,
                 Err(_) => {
@@ -313,7 +322,7 @@ async fn main() -> Result<(), Report> {
                     );
                 }
 
-                let pb = ProgressBar::new(ch_total);
+                let pb = MPB.add(ProgressBar::new(ch_total));
                 pb.set_style(
                     ProgressStyle::with_template(
                         "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({per_sec}, eta {eta}) {msg}",
