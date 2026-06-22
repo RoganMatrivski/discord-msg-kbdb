@@ -27,6 +27,13 @@ pub enum Commands {
         #[arg(short, long)]
         accel: bool,
     },
+
+    Export {
+        output: std::path::PathBuf,
+    },
+    Import {
+        input: std::path::PathBuf,
+    },
 }
 
 const VERBOSE_LEVELS: &[&str] = &["info", "debug", "trace"];

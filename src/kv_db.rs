@@ -270,3 +270,83 @@ impl IntoIterator for &AppKvTable {
         }
     }
 }
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// One line in the NDJSON dump file.
+#[derive(Serialize, Deserialize)]
+struct DumpLine {
+    /// Channel/table name (stringified snowflake).
+    channel: String,
+    message: DiscordMessage,
+}
+
+impl AppKvDb {
+    /// Export every table to a single NDJSON file.
+    /// Each line: `{"channel":"<id>","message":{...}}`.
+    /// Returns total messages written.
+    pub fn export_all(&self, path: impl AsRef<Path>) -> Result<u64> {
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+
+        let mut total: u64 = 0;
+
+        for table_name in self.db.list_keyspace_names() {
+            let table_name = table_name.to_string();
+            let table = self.get_table(&table_name)?;
+
+            for msg_result in &table {
+                let message = msg_result?;
+                let line = DumpLine {
+                    channel: table_name.clone(),
+                    message,
+                };
+                serde_json::to_writer(&mut writer, &line)?;
+                writer.write_all(b"\n")?;
+                total += 1;
+            }
+        }
+
+        writer.flush()?;
+        tracing::info!(total, "Export complete");
+        Ok(total)
+    }
+
+    /// Import a NDJSON dump produced by `export_all`.
+    /// Skips lines that fail to parse (logs a warning per bad line).
+    /// Returns (imported, skipped) counts.
+    pub fn import_all(&self, path: impl AsRef<Path>) -> Result<(u64, u64)> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+
+        let mut imported: u64 = 0;
+        let mut skipped: u64 = 0;
+
+        for (line_no, line) in reader.lines().enumerate() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            match serde_json::from_str::<DumpLine>(trimmed) {
+                Ok(entry) => {
+                    let table = self.get_table(&entry.channel)?;
+                    table.set(entry.message.id, entry.message)?;
+                    imported += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(line = line_no + 1, error = %e, "Skipping malformed line");
+                    skipped += 1;
+                }
+            }
+        }
+
+        tracing::info!(imported, skipped, "Import complete");
+        Ok((imported, skipped))
+    }
+}

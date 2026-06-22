@@ -101,6 +101,13 @@ async fn main() -> Result<(), Report> {
 
             commands::embed::run(&appstate, accel_mode).await?;
         }
+
+        init::Commands::Export { output } => {
+            appstate.appkvdb.export_all(output)?;
+        }
+        init::Commands::Import { input } => {
+            appstate.appkvdb.import_all(input)?;
+        }
     }
 
     Ok(())
