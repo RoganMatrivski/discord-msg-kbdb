@@ -21,7 +21,11 @@ pub enum Accel {
 pub fn execution_providers_for(
     accel: Accel,
 ) -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
+    #[cfg(feature = "accel")]
     let mut providers = Vec::new();
+    #[cfg(not(feature = "accel"))]
+    let providers = Vec::new();
+
     if accel == Accel::Gpu {
         #[cfg(all(target_os = "linux", feature = "accel"))]
         {
