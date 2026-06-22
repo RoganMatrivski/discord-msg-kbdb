@@ -39,15 +39,24 @@ async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
-    let cachedir = directories::ProjectDirs::from("com.github", "roganmatrivski", "discord-msg-kb")
+    let projdir = directories::ProjectDirs::from("com.github", "roganmatrivski", "discord-msg-kb");
+
+    let cachedir = &projdir
         .and_then(|proj| Some(proj.cache_dir().to_path_buf()))
         .or_else(|| {
-            directories::BaseDirs::new().map(|base| base.cache_dir().join("discord-msg-kb"))
+            directories::BaseDirs::new().map(|base| base.cache_dir().join("discord-msg-kb/cache"))
         })
-        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb"));
+        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/cache"));
 
-    tracing::trace!("Opening database at ./tmp/db/...");
-    let db = Database::builder("./tmp/db/").open()?;
+    let kvdbdir = &projdir
+        .and_then(|proj| Some(proj.data_dir().to_path_buf()))
+        .or_else(|| {
+            directories::BaseDirs::new().map(|base| base.data_dir().join("discord-msg-kb/kvdb"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/kvdb"));
+
+    tracing::trace!("Opening database at {kvdbdir:?}");
+    let db = Database::builder(&kvdbdir).open()?;
     tracing::trace!("Database opened.");
 
     let appkvdb = AppKvDb { db };
