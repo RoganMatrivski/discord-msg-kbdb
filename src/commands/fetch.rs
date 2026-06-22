@@ -1,11 +1,12 @@
 use color_eyre::Report;
 
-use crate::{discord, kv_db::AppKvDb};
+use crate::AppState;
 
 pub async fn run(
+    AppState {
+        client, appkvdb, ..
+    }: &AppState,
     channel_ids: Vec<u64>,
-    client: &::discord::DiscordClient<discord::ReqwestHttpClient>,
-    appkvdb: &AppKvDb,
 ) -> Result<(), Report> {
     for chan_id in channel_ids {
         tracing::trace!("Accessing table for channel {}", chan_id);

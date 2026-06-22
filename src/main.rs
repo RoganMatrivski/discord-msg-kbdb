@@ -25,6 +25,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub static MPB: LazyLock<ProgressBarLogWriter<Stderr>> =
     LazyLock::new(|| ProgressBarLogWriter::default());
 
+pub struct AppState {
+    appkvdb: AppKvDb,
+    client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
+    cachedir: std::path::PathBuf,
+}
+
 #[tracing::instrument]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Report> {
@@ -48,9 +54,15 @@ async fn main() -> Result<(), Report> {
     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?, appkvdb.clone())?;
     tracing::trace!("Discord client initialized.");
 
+    let appstate = AppState {
+        cachedir,
+        appkvdb,
+        client,
+    };
+
     match args.command {
         init::Commands::Fetch { channel_ids } => {
-            commands::fetch::run(channel_ids, &client, &appkvdb).await?;
+            commands::fetch::run(&appstate, channel_ids).await?;
         }
         init::Commands::Embed {
             #[cfg(feature = "accel")]
@@ -65,7 +77,7 @@ async fn main() -> Result<(), Report> {
             #[cfg(not(feature = "accel"))]
             let accel_mode = accel::Accel::Cpu;
 
-            commands::embed::run(accel_mode, cachedir, &appkvdb, &client).await?;
+            commands::embed::run(&appstate, accel_mode).await?;
         }
     }
 

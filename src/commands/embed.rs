@@ -1,27 +1,27 @@
 use color_eyre::Report;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::PathBuf;
 
 use crate::{
-    MPB,
+    AppState, MPB,
     accel::{Accel, execution_providers_for},
     discord,
     embedding::{add_batch_to_table, embed_pending, get_max_embedded_id, messages_schema},
-    extract,
-    kv_db::AppKvDb,
-    models,
+    extract, models,
 };
 
 pub async fn run(
+    AppState {
+        cachedir,
+        appkvdb,
+        client,
+        ..
+    }: &AppState,
     accel: Accel,
-    cachedir: PathBuf,
-    appkvdb: &AppKvDb,
-    client: &::discord::DiscordClient<discord::ReqwestHttpClient>,
 ) -> Result<(), Report> {
     let mut model = TextEmbedding::try_new(
         TextInitOptions::new(EmbeddingModel::BGESmallENV15)
-            .with_cache_dir(cachedir)
+            .with_cache_dir(cachedir.clone())
             .with_execution_providers(execution_providers_for(accel))
             .with_show_download_progress(true),
     )
