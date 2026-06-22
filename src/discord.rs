@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::kv_db::AppKvDb;
 use backon::{ExponentialBuilder, Retryable};
-use discord::{Channel, DiscordClient, HttpClient, User};
+use discord::{DiscordClient, HttpClient};
 use eyre::{Result, eyre};
 use serde::{Deserialize, Serialize};
 

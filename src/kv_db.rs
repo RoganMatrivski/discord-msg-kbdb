@@ -8,6 +8,7 @@ pub struct AppKvDb {
     pub db: fjall::Database,
 }
 
+#[allow(dead_code)]
 impl AppKvDb {
     pub fn get_table(&self, table: impl AsRef<str>) -> Result<AppKvTable> {
         Ok(AppKvTable {
