@@ -41,14 +41,16 @@ async fn main() -> Result<(), Report> {
 
     let projdir = directories::ProjectDirs::from("com.github", "roganmatrivski", "discord-msg-kb");
 
-    let cachedir = &projdir
+    let cachedir = projdir
+        .as_ref()
         .and_then(|proj| Some(proj.cache_dir().to_path_buf()))
         .or_else(|| {
             directories::BaseDirs::new().map(|base| base.cache_dir().join("discord-msg-kb/cache"))
         })
         .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/cache"));
 
-    let kvdbdir = &projdir
+    let kvdbdir = projdir
+        .as_ref()
         .and_then(|proj| Some(proj.data_dir().to_path_buf()))
         .or_else(|| {
             directories::BaseDirs::new().map(|base| base.data_dir().join("discord-msg-kb/kvdb"))
@@ -85,7 +87,7 @@ async fn main() -> Result<(), Report> {
     });
 
     let appstate = AppState {
-        cachedir,
+        cachedir: cachedir.clone(),
         appkvdb,
         client,
         cancel_token: token,
