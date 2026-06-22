@@ -22,6 +22,8 @@ pub enum Commands {
     },
     /// Run embedding process
     Embed {
+        /// Use GPU acceleration (only available if built with `--features accel`)
+        #[cfg(feature = "accel")]
         #[arg(short, long)]
         accel: bool,
     },

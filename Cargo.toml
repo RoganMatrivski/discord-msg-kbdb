@@ -40,10 +40,16 @@ tracing-error = "0.2.1"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-ort = { version = "2.0.0-rc.12", features = ["directml"] }
+ort = { version = "2.0.0-rc.12" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ort = { version = "2.0.0-rc.12", features = ["webgpu"] }
+ort = { version = "2.0.0-rc.12" }
+
+[features]
+default = []
+# `cargo build --features accel` pulls in the GPU backend for whichever
+# platform you're building on. Plain `cargo build` stays GPU-free.
+accel = ["ort/directml", "ort/webgpu"]
 
 [profile.dev]
 debug = "line-tables-only"

@@ -44,16 +44,14 @@ fn execution_providers_for(
     accel: Accel,
 ) -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
     let mut providers = Vec::new();
-
     if accel == Accel::Gpu {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "accel"))]
         {
             use ort::ep::WebGPU;
             tracing::info!("GPU acceleration requested: trying WebGPU execution provider (Linux)");
             providers.push(WebGPU::default().into());
         }
-
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "accel"))]
         {
             use ort::ep::DirectML;
             tracing::info!(
@@ -61,17 +59,14 @@ fn execution_providers_for(
             );
             providers.push(DirectML::default().into());
         }
-
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "accel")))]
         {
             tracing::warn!(
-                "GPU acceleration requested but no execution provider is wired up for this OS; using CPU"
+                "GPU acceleration requested but this binary was built without the `accel` feature \
+                 (or isn't on a supported OS); using CPU"
             );
         }
     }
-
-    // No explicit CPU EP needed here: ort falls back to CPU automatically
-    // for any op/EP the list above doesn't cover.
     providers
 }
 
@@ -255,9 +250,14 @@ async fn main() -> Result<(), Report> {
                 }
             }
         }
-        init::Commands::Embed { accel } => {
-            // Default to CPU; this is a placeholder until wired to a CLI flag / env var.
+        init::Commands::Embed {
+            #[cfg(feature = "accel")]
+            accel,
+        } => {
+            #[cfg(feature = "accel")]
             let accel = if accel { Accel::Gpu } else { Accel::Cpu };
+            #[cfg(not(feature = "accel"))]
+            let accel = Accel::Cpu;
 
             let mut model = TextEmbedding::try_new(
                 TextInitOptions::new(EmbeddingModel::BGESmallENV15)
