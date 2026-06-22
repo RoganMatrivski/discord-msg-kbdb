@@ -4,7 +4,10 @@ use crate::AppState;
 
 pub async fn run(
     AppState {
-        client, appkvdb, ..
+        client,
+        appkvdb,
+        cancel_token,
+        ..
     }: &AppState,
     channel_ids: Vec<u64>,
 ) -> Result<(), Report> {
@@ -34,6 +37,11 @@ pub async fn run(
         while let msgs = client.get_messages_before(chan_id, lastmsg, 100).await?
             && !msgs.is_empty()
         {
+            if cancel_token.is_cancelled() {
+                tracing::info!(channel = %chan_id, "Shutdown requested, stopping fetch");
+                break;
+            }
+
             // Should be guaranteed from while guard clause
             let last_id = msgs.last().unwrap().id;
 

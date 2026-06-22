@@ -15,7 +15,7 @@ pub async fn run(
         cachedir,
         appkvdb,
         client,
-        ..
+        cancel_token,
     }: &AppState,
     accel: Accel,
 ) -> Result<(), Report> {
@@ -78,6 +78,11 @@ pub async fn run(
     let overall_start = std::time::Instant::now();
 
     for (ch_idx, ch_table_name) in channel_names.iter().enumerate() {
+        if cancel_token.is_cancelled() {
+            tracing::info!(channel = %ch_table_name, "Shutdown requested, stopping message loop");
+            break;
+        }
+
         let chtable = appkvdb.get_table(ch_table_name)?;
         let ch_total = chtable.len() as u64;
 
@@ -133,6 +138,11 @@ pub async fn run(
         let mut logged_skip_done = false;
 
         for msg_result in chtable {
+            if cancel_token.is_cancelled() {
+                tracing::info!(channel = %ch_table_name, "Shutdown requested, stopping message loop");
+                break;
+            }
+
             let msg = msg_result?;
 
             if let Some(resume_id) = resume_after_id

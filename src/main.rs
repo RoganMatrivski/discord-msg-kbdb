@@ -3,6 +3,7 @@ use eyre::Result;
 use fjall::Database;
 use std::io::Stderr;
 use std::sync::LazyLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::init::ProgressBarLogWriter;
 use crate::kv_db::AppKvDb;
@@ -29,6 +30,7 @@ pub struct AppState {
     appkvdb: AppKvDb,
     client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
     cachedir: std::path::PathBuf,
+    cancel_token: CancellationToken,
 }
 
 #[tracing::instrument]
@@ -54,10 +56,30 @@ async fn main() -> Result<(), Report> {
     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?, appkvdb.clone())?;
     tracing::trace!("Discord client initialized.");
 
+    let token = CancellationToken::new();
+    let token_signal = token.clone();
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).unwrap();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = sigterm.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await.unwrap();
+
+        tracing::info!("Shutdown signal received, finishing current batch...");
+        token_signal.cancel();
+    });
+
     let appstate = AppState {
         cachedir,
         appkvdb,
         client,
+        cancel_token: token,
     };
 
     match args.command {
