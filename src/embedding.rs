@@ -21,10 +21,12 @@ use crate::models;
 pub struct Embedder {
     model: TextEmbedding,
     pub dim: i32,
+    pub model_name: String,
 }
 
 impl Embedder {
     pub fn new(options: TextInitOptions) -> Result<Self, Report> {
+        let model_name = options.model_name.to_string();
         let mut model = TextEmbedding::try_new(options).map_err(|e| eyre::eyre!(e))?;
         let dim = model
             .embed(&["probe"], None)
@@ -32,7 +34,11 @@ impl Embedder {
             .first()
             .ok_or_else(|| eyre::eyre!("probe embed returned empty"))?
             .len() as i32;
-        Ok(Self { model, dim })
+        Ok(Self {
+            model,
+            dim,
+            model_name,
+        })
     }
 
     pub fn embed(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, Report> {
