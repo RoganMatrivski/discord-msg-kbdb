@@ -1,6 +1,7 @@
 FROM rust:1.96-slim-trixie AS builder
 RUN apt-get update && apt-get install -y \
     pkg-config libssl-dev cmake git protobuf-compiler \
+    g++ \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /usr/src/app
 
@@ -19,10 +20,6 @@ RUN mkdir -p src lib/discord/src \
 # 3. Now copy real source and touch main.rs so cargo knows to relink
 COPY src ./src
 COPY lib/discord/src ./lib/discord/src
-
-RUN apt-get update && apt-get install -y \
-    g++ \
-    && rm -rf /var/lib/apt/lists/*
 
 RUN touch src/main.rs lib/discord/src/lib.rs \
     && cargo build --release
