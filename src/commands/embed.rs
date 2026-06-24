@@ -1,6 +1,7 @@
 use color_eyre::Report;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use indicatif::{ProgressBar, ProgressStyle};
+use rand::seq::IteratorRandom;
 
 use crate::{
     AppState, MPB,
@@ -9,6 +10,156 @@ use crate::{
     embedding::{add_batch_to_table, embed_pending, get_max_embedded_id, messages_schema},
     extract, models,
 };
+
+use argmin::core::{CostFunction, Error, Executor, State};
+use argmin::solver::goldensectionsearch::GoldenSectionSearch;
+
+pub struct EmbedOptimTest {
+    embedder: std::rc::Rc<std::sync::Mutex<TextEmbedding>>,
+    strings: Vec<String>,
+}
+
+impl EmbedOptimTest {
+    pub fn new(embedder: TextEmbedding, msgs: Vec<String>) -> eyre::Result<Self> {
+        let embedder = std::rc::Rc::new(std::sync::Mutex::new(embedder));
+        Ok(Self {
+            embedder,
+            strings: msgs,
+        })
+    }
+
+    pub fn warmup(&self) {
+        self.embedder
+            .lock()
+            .expect("Failed to get embedder mutex")
+            .embed(&self.strings[..32], Some(32))
+            .expect("Failed to embed string");
+    }
+
+    pub fn score_embed(&self, batch_size: f64) -> f64 {
+        let batch = batch_size.round().clamp(1.0, self.strings.len() as f64) as usize;
+        let now = std::time::Instant::now();
+        self.embedder
+            .lock()
+            .expect("Failed to get embedder mutex")
+            .embed(&self.strings[..batch], Some(batch))
+            .expect("Failed to embed string");
+        batch as f64 / now.elapsed().as_secs_f64()
+    }
+
+    pub fn avg_score_embed(&self, batch_size: f64) -> f64 {
+        let mut times = vec![];
+        for _ in 0..8 {
+            times.push(self.score_embed(batch_size));
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[times.len() / 2]
+    }
+
+    pub fn get_minmax(&mut self) -> (f64, f64) {
+        let mut prev_score = self.avg_score_embed(1.0);
+        let mut last_x = 0;
+
+        for x in 1..32 {
+            let batch = 2f64.powi(x);
+            let curr = self.avg_score_embed(batch);
+            println!("batch={} score={}", batch, curr);
+
+            if curr < prev_score {
+                break;
+            }
+
+            last_x = x;
+            prev_score = curr;
+        }
+
+        (2f64.powi(last_x), 2f64.powi(last_x + 1))
+    }
+
+    pub fn optim(mut self) -> f64 {
+        let (min, max) = self.get_minmax();
+
+        let solver = GoldenSectionSearch::new(min, max)
+            .expect("Failed to init GoldenSectionSearch")
+            .with_tolerance(1e-2)
+            .expect("Failed to set tolerance");
+
+        let wrapped = EmbedOptimProgress::new(self);
+
+        let res = Executor::new(wrapped, solver)
+            .configure(|state| state.param((min + max) / 2.0))
+            .run()
+            .expect("Failed to run executor");
+
+        let best = res.state();
+        let param = best.get_param().copied().unwrap_or(32.0);
+        let cost = best.get_cost();
+
+        res.problem
+            .problem
+            .expect("Failed getting `problem`")
+            .pb
+            .finish_with_message(format!(
+                "done  best_batch={param:.2}  throughput={:.2} strings/s",
+                -cost,
+            ));
+
+        param
+    }
+}
+
+impl CostFunction for EmbedOptimTest {
+    type Param = f64;
+    type Output = f64;
+
+    fn cost(&self, param: &Self::Param) -> Result<Self::Output, Error> {
+        Ok(-self.avg_score_embed(*param))
+    }
+}
+
+// ── progress wrapper ──────────────────────────────────────────────────────────
+
+struct EmbedOptimProgress {
+    inner: EmbedOptimTest,
+    pb: ProgressBar,
+    iter: std::cell::Cell<u64>,
+}
+
+impl EmbedOptimProgress {
+    fn new(inner: EmbedOptimTest) -> Self {
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::with_template("{spinner:.cyan} [{elapsed_precise}] {msg}")
+                .unwrap()
+                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", ""]),
+        );
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        Self {
+            inner,
+            pb,
+            iter: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl CostFunction for EmbedOptimProgress {
+    type Param = f64;
+    type Output = f64;
+
+    fn cost(&self, param: &f64) -> Result<f64, Error> {
+        self.inner.warmup();
+        let cost = self.inner.cost(param)?;
+        let throughput = -cost;
+        let n = self.iter.get() + 1;
+        self.iter.set(n);
+
+        self.pb.set_message(format!(
+            "iter={n:>4}  batch={param:>8.2}  throughput={throughput:>10.2} strings/s",
+        ));
+
+        Ok(cost)
+    }
+}
 
 pub async fn run(
     AppState {
@@ -48,36 +199,79 @@ pub async fn run(
     let batch_size: usize = std::env::var("BATCH_SIZE")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(256);
+        .unwrap_or(128);
 
-    // Embedding sub-batch: how many texts go into a single
-    // model.embed() call. Separate from `batch_size` (the LanceDB
-    // write batch) since the optimal size for each differs —
-    // embedding wants smallish batches that fit comfortably in
-    // memory/compute, LanceDB writes are cheap to make larger.
-    let embed_batch_size: usize = std::env::var("EMBED_BATCH_SIZE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(32);
-    let mut pending: Vec<models::StoredMessage> = Vec::new();
-    let mut pending_texts: Vec<String> = Vec::new();
-
-    let channel_names: Vec<String> = appkvdb
+    let channel_ids: Vec<String> = appkvdb
         .db
         .list_keyspace_names()
         .into_iter()
+        .filter(|x| x.parse::<usize>().is_ok())
         .map(|s| s.to_string())
         .collect();
-    tracing::info!(
-        channel_count = channel_names.len(),
-        "Found channels to embed"
-    );
+    tracing::info!(channel_count = channel_ids.len(), "Found channels to embed");
+
+    let get_random_msg = || {
+        use rand::seq::SliceRandom;
+        let mut rng = rand::rng();
+        let mut ch_ids = channel_ids.iter().collect::<Vec<_>>();
+        ch_ids.shuffle(&mut rng);
+
+        let table = loop {
+            let Some(id) = ch_ids.pop() else {
+                tracing::error!("Channel IDs exhausted");
+                break None;
+            };
+
+            if let Some(t) = appkvdb.get_table(id).ok()
+                && !t.is_empty()
+            {
+                break Some(t);
+            }
+        }
+        .expect("no table found for any channel id");
+
+        table
+            .iter()
+            .choose(&mut rng)
+            .expect("Random message somehow empty")
+            .expect("Failed processing random discord message")
+    };
+
+    let embed_batch_size = if let Some(b) = std::env::var("EMBED_BATCH_SIZE")
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok())
+    {
+        tracing::info!(
+            batch_size = b,
+            "EMBED_BATCH_SIZE env defined. Using those..."
+        );
+        b
+    } else {
+        tracing::info!("Finding optimal batch size");
+        let emoptest = EmbedOptimTest::new(
+            TextEmbedding::try_new(
+                TextInitOptions::new(EmbeddingModel::BGESmallENV15)
+                    .with_cache_dir(cachedir.clone())
+                    .with_execution_providers(execution_providers_for(accel))
+                    .with_show_download_progress(true),
+            )
+            .map_err(|e| eyre::eyre!(e))?,
+            (0..128)
+                .map(|_| get_random_msg().to_context_string())
+                .collect(),
+        )?;
+
+        emoptest.optim() as usize
+    };
+
+    let mut pending: Vec<models::StoredMessage> = Vec::new();
+    let mut pending_texts: Vec<String> = Vec::new();
 
     let mut total_embedded: u64 = 0;
     let mut total_flushed: u64 = 0;
     let overall_start = std::time::Instant::now();
 
-    for (ch_idx, ch_table_name) in channel_names.iter().enumerate() {
+    for (ch_idx, ch_table_name) in channel_ids.iter().enumerate() {
         if cancel_token.is_cancelled() {
             tracing::info!(channel = %ch_table_name, "Shutdown requested, stopping message loop");
             break;
@@ -102,7 +296,7 @@ pub async fn run(
         tracing::info!(
             channel = %ch_table_name,
             channel_index = ch_idx + 1,
-            channel_total = channel_names.len(),
+            channel_total = channel_ids.len(),
             message_count = ch_total,
             resume_after_id,
             skip_estimate = ch_skip_estimate,
@@ -126,11 +320,10 @@ pub async fn run(
             .unwrap()
             .progress_chars("#>-"),
         );
-        pb.enable_steady_tick(std::time::Duration::from_millis(120));
         pb.set_message(format!(
             "channel {ch_table_name} ({}/{})",
             ch_idx + 1,
-            channel_names.len()
+            channel_ids.len()
         ));
 
         let mut ch_msg_count: u64 = 0;
@@ -224,7 +417,7 @@ pub async fn run(
                 pb.set_message(format!(
                     "channel {ch_table_name} ({}/{}) - flushing batch",
                     ch_idx + 1,
-                    channel_names.len()
+                    channel_ids.len()
                 ));
                 let flush_batch = std::mem::take(&mut batch);
                 add_batch_to_table(&table, flush_batch).await?;
@@ -232,7 +425,7 @@ pub async fn run(
                 pb.set_message(format!(
                     "channel {ch_table_name} ({}/{})",
                     ch_idx + 1,
-                    channel_names.len()
+                    channel_ids.len()
                 ));
             }
         }
@@ -255,7 +448,7 @@ pub async fn run(
         tracing::info!(
             channel = %ch_table_name,
             channel_index = ch_idx + 1,
-            channel_total = channel_names.len(),
+            channel_total = channel_ids.len(),
             embedded_count = ch_msg_count,
             skipped_count = ch_skipped_count,
             "Finished embedding channel"
