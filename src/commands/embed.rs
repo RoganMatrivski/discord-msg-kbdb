@@ -178,22 +178,7 @@ pub async fn run(
     )
     .map_err(|e| eyre::eyre!(e))?;
 
-    let schema = messages_schema();
-
-    tracing::info!("Connecting to LanceDB...");
-    let azure_path = std::env::var("AZURE_STORAGE_PATH").unwrap_or("default".into());
-    tracing::debug!("Using Azure path {azure_path}");
-    let connstr = format!("az://{azure_path}");
-    let lancedb = lancedb::connect(&connstr).execute().await?;
-    let table = match lancedb.open_table("messages").execute().await {
-        Ok(t) => t,
-        Err(_) => {
-            lancedb
-                .create_empty_table("messages", schema.clone())
-                .execute()
-                .await?
-        }
-    };
+    let table = crate::vecdb::get_table().await?;
 
     let mut batch: Vec<models::StoredMessage> = Vec::new();
     let batch_size: usize = std::env::var("BATCH_SIZE")
