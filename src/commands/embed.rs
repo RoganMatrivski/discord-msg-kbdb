@@ -7,7 +7,7 @@ use crate::{
     AppState, MPB,
     accel::{Accel, execution_providers_for},
     discord,
-    embedding::{add_batch_to_table, embed_pending, get_max_embedded_id, messages_schema},
+    embedding::get_max_embedded_id,
     extract, models,
 };
 
@@ -167,18 +167,12 @@ pub async fn run(
         appkvdb,
         client,
         cancel_token,
+        embedder: model,
     }: &AppState,
     accel: Accel,
 ) -> Result<(), Report> {
-    let mut model = TextEmbedding::try_new(
-        TextInitOptions::new(EmbeddingModel::BGESmallENV15)
-            .with_cache_dir(cachedir.clone())
-            .with_execution_providers(execution_providers_for(accel))
-            .with_show_download_progress(true),
-    )
-    .map_err(|e| eyre::eyre!(e))?;
-
-    let table = crate::vecdb::get_table().await?;
+    let mut model = model.lock().await;
+    let table = model.get_table().await?;
 
     let mut batch: Vec<models::StoredMessage> = Vec::new();
     let batch_size: usize = std::env::var("BATCH_SIZE")
@@ -377,7 +371,7 @@ pub async fn run(
 
             if pending.len() >= embed_batch_size {
                 let embedded_now = pending.len() as u64;
-                embed_pending(&mut model, &mut pending, &mut pending_texts)?;
+                model.embed_pending(&mut pending, &mut pending_texts)?;
                 batch.append(&mut pending);
 
                 ch_msg_count += embedded_now;
@@ -405,7 +399,7 @@ pub async fn run(
                     channel_ids.len()
                 ));
                 let flush_batch = std::mem::take(&mut batch);
-                add_batch_to_table(&table, flush_batch).await?;
+                model.add_batch_to_table(&table, flush_batch).await?;
                 total_flushed += flush_len;
                 pb.set_message(format!(
                     "channel {ch_table_name} ({}/{})",
@@ -419,7 +413,7 @@ pub async fn run(
         // (or dropped) past the end of this channel's loop.
         if !pending.is_empty() {
             let embedded_now = pending.len() as u64;
-            embed_pending(&mut model, &mut pending, &mut pending_texts)?;
+            model.embed_pending(&mut pending, &mut pending_texts)?;
             batch.append(&mut pending);
 
             ch_msg_count += embedded_now;
@@ -443,7 +437,7 @@ pub async fn run(
     if !batch.is_empty() {
         let final_batch_len = batch.len() as u64;
         tracing::info!("Flushing final batch of {} messages...", final_batch_len);
-        add_batch_to_table(&table, batch).await?;
+        model.add_batch_to_table(&table, batch).await?;
         total_flushed += final_batch_len;
     }
 

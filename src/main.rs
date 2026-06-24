@@ -32,6 +32,7 @@ pub struct AppState {
     client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
     cachedir: std::path::PathBuf,
     cancel_token: CancellationToken,
+    embedder: std::sync::Arc<tokio::sync::Mutex<embedding::Embedder>>,
 }
 
 #[tracing::instrument]
@@ -87,11 +88,21 @@ async fn main() -> Result<(), Report> {
         token_signal.cancel();
     });
 
+    let embedder = embedding::Embedder::new(
+        fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+            .with_cache_dir(cachedir.clone())
+            // .with_execution_providers(execution_providers_for(accel))
+            .with_show_download_progress(true),
+    )?;
+
+    let embedder = std::sync::Arc::new(tokio::sync::Mutex::new(embedder));
+
     let appstate = AppState {
         cachedir: cachedir.clone(),
         appkvdb,
         client,
         cancel_token: token,
+        embedder,
     };
 
     match args.command {
@@ -113,6 +124,7 @@ async fn main() -> Result<(), Report> {
 
             commands::embed::run(&appstate, accel_mode).await?;
         }
+        init::Commands::Search { query } => commands::search::run(&appstate, query).await?,
 
         init::Commands::Export { output } => {
             appstate.appkvdb.export_all(output)?;

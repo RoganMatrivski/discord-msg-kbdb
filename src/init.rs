@@ -27,6 +27,9 @@ pub enum Commands {
         #[arg(short, long)]
         accel: bool,
     },
+    Search {
+        query: String,
+    },
 
     Export {
         output: std::path::PathBuf,
