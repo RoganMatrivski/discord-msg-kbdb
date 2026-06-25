@@ -5,17 +5,11 @@ use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::init::ProgressBarLogWriter;
-use crate::kv_db::AppKvDb;
 
 mod accel;
-mod commands;
+// mod commands;
 mod discord;
-mod embedding;
-mod extract;
 mod init;
-mod kv_db;
-mod models;
-mod vecdb;
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -27,11 +21,9 @@ pub static MPB: LazyLock<ProgressBarLogWriter<Stderr>> =
     LazyLock::new(|| ProgressBarLogWriter::default());
 
 pub struct AppState {
-    appkvdb: AppKvDb,
     client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
     cachedir: std::path::PathBuf,
     cancel_token: CancellationToken,
-    embedder: std::sync::Arc<tokio::sync::Mutex<embedding::Embedder>>,
 }
 
 #[tracing::instrument]
@@ -50,12 +42,7 @@ async fn main() -> Result<(), Report> {
         })
         .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/cache"));
 
-    let object_store = std::sync::Arc::new(slatedb::object_store::memory::InMemory::new());
-    let db =
-        std::sync::Arc::new(slatedb::Db::open("/tmp/slatedb_full_example", object_store).await?);
-    tracing::trace!("Database opened.");
-
-    let appkvdb = AppKvDb { db };
+    // let appkvdb = AppKvDb { db };
 
     tracing::trace!("Initializing Discord client...");
     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
@@ -80,51 +67,49 @@ async fn main() -> Result<(), Report> {
         token_signal.cancel();
     });
 
-    let embedder = embedding::Embedder::new(
-        fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-            .with_cache_dir(cachedir.clone())
-            // .with_execution_providers(execution_providers_for(accel))
-            .with_show_download_progress(true),
-    )?;
+    // let embedder = embedding::Embedder::new(
+    //     fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+    //         .with_cache_dir(cachedir.clone())
+    //         // .with_execution_providers(execution_providers_for(accel))
+    //         .with_show_download_progress(true),
+    // )?;
 
-    let embedder = std::sync::Arc::new(tokio::sync::Mutex::new(embedder));
+    // let embedder = std::sync::Arc::new(tokio::sync::Mutex::new(embedder));
 
     let appstate = AppState {
         cachedir: cachedir.clone(),
-        appkvdb,
         client,
         cancel_token: token,
-        embedder,
     };
 
-    match args.command {
-        init::Commands::Fetch { channel_ids } => {
-            commands::fetch::run(&appstate, channel_ids).await?;
-        }
-        init::Commands::Embed {
-            #[cfg(feature = "accel")]
-            accel,
-        } => {
-            #[cfg(feature = "accel")]
-            let accel_mode = if accel {
-                accel::Accel::Gpu
-            } else {
-                accel::Accel::Cpu
-            };
-            #[cfg(not(feature = "accel"))]
-            let accel_mode = accel::Accel::Cpu;
+    // match args.command {
+    //     init::Commands::Fetch { channel_ids } => {
+    //         commands::fetch::run(&appstate, channel_ids).await?;
+    //     }
+    //     init::Commands::Embed {
+    //         #[cfg(feature = "accel")]
+    //         accel,
+    //     } => {
+    //         #[cfg(feature = "accel")]
+    //         let accel_mode = if accel {
+    //             accel::Accel::Gpu
+    //         } else {
+    //             accel::Accel::Cpu
+    //         };
+    //         #[cfg(not(feature = "accel"))]
+    //         let accel_mode = accel::Accel::Cpu;
 
-            commands::embed::run(&appstate, accel_mode).await?;
-        }
-        init::Commands::Search { query } => commands::search::run(&appstate, query).await?,
+    //         commands::embed::run(&appstate, accel_mode).await?;
+    //     }
+    //     init::Commands::Search { query } => commands::search::run(&appstate, query).await?,
 
-        init::Commands::Export { output } => {
-            appstate.appkvdb.export_all(output).await?;
-        }
-        init::Commands::Import { input } => {
-            appstate.appkvdb.import_all(input).await?;
-        }
-    }
+    //     init::Commands::Export { output } => {
+    //         appstate.appkvdb.export_all(output).await?;
+    //     }
+    //     init::Commands::Import { input } => {
+    //         appstate.appkvdb.import_all(input).await?;
+    //     }
+    // }
 
     Ok(())
 }
