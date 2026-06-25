@@ -7,23 +7,22 @@ pub struct DiscordMessage {
 
 impl std::ops::Deref for DiscordMessage {
     type Target = discord::Message;
-
     fn deref(&self) -> &Self::Target {
         &self.msg
     }
 }
 
-impl TryFrom<DiscordMessage> for fjall::Slice {
+impl TryFrom<DiscordMessage> for Vec<u8> {
     type Error = postcard::Error;
     fn try_from(msg: DiscordMessage) -> std::result::Result<Self, Self::Error> {
-        postcard::to_stdvec(&msg).map(Self::from)
+        postcard::to_stdvec(&msg)
     }
 }
 
-impl TryFrom<fjall::Slice> for DiscordMessage {
+impl TryFrom<&[u8]> for DiscordMessage {
     type Error = postcard::Error;
-    fn try_from(value: fjall::Slice) -> std::result::Result<Self, Self::Error> {
-        postcard::from_bytes(&value)
+    fn try_from(value: &[u8]) -> std::result::Result<Self, Self::Error> {
+        postcard::from_bytes(value)
     }
 }
 

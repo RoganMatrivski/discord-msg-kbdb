@@ -1,7 +1,7 @@
 use color_eyre::Report;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use futures::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
-use rand::seq::IteratorRandom;
 
 use crate::{
     AppState, MPB,
@@ -180,16 +180,10 @@ pub async fn run(
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
 
-    let channel_ids: Vec<String> = appkvdb
-        .db
-        .list_keyspace_names()
-        .into_iter()
-        .filter(|x| x.parse::<usize>().is_ok())
-        .map(|s| s.to_string())
-        .collect();
+    let channel_ids: Vec<String> = appkvdb.list_table_names().await?;
     tracing::info!(channel_count = channel_ids.len(), "Found channels to embed");
 
-    let get_random_msg = || {
+    let get_random_msg = async || {
         use rand::seq::SliceRandom;
         let mut rng = rand::rng();
         let mut ch_ids = channel_ids.iter().collect::<Vec<_>>();
@@ -201,8 +195,9 @@ pub async fn run(
                 break None;
             };
 
-            if let Some(t) = appkvdb.get_table(id).ok()
-                && !t.is_empty()
+            if let Some(t) = appkvdb.get_table(id).await.ok()
+                && let Ok(b) = t.is_empty().await
+                && !b
             {
                 break Some(t);
             }
@@ -210,10 +205,10 @@ pub async fn run(
         .expect("no table found for any channel id");
 
         table
-            .iter()
-            .choose(&mut rng)
+            .choose_random(&mut rng)
+            .await
+            .expect("Failed getting random discord message")
             .expect("Random message somehow empty")
-            .expect("Failed processing random discord message")
     };
 
     let embed_batch_size = if let Some(b) = std::env::var("EMBED_BATCH_SIZE")
@@ -235,9 +230,10 @@ pub async fn run(
                     .with_show_download_progress(true),
             )
             .map_err(|e| eyre::eyre!(e))?,
-            (0..128)
-                .map(|_| get_random_msg().to_context_string())
-                .collect(),
+            futures::future::join_all(
+                (0..128).map(|_| async { get_random_msg().await.to_context_string() }),
+            )
+            .await,
         )?;
 
         emoptest.optim() as usize
@@ -256,8 +252,8 @@ pub async fn run(
             break;
         }
 
-        let chtable = appkvdb.get_table(ch_table_name)?;
-        let ch_total = chtable.len() as u64;
+        let chtable = appkvdb.get_table(ch_table_name).await?;
+        let ch_total = chtable.len().await? as u64;
 
         let channel_id: u64 = ch_table_name.parse().map_err(|e| {
             eyre::eyre!("channel table name {ch_table_name:?} isn't a valid channel id: {e}")
@@ -268,9 +264,13 @@ pub async fn run(
         // kv table iterates in ascending key order), so an aborted run
         // doesn't redo embedding work it already finished.
         let resume_after_id = get_max_embedded_id(&table, channel_id).await?;
-        let ch_skip_estimate = resume_after_id
-            .map(|id| chtable.count_up_to(::discord::Snowflake(id)) as u64)
-            .unwrap_or(0);
+        let ch_skip_estimate = match resume_after_id {
+            Some(id) => {
+                async { eyre::Ok(chtable.count_up_to(::discord::Snowflake(id)).await? as u64) }
+                    .await?
+            }
+            None => 0,
+        };
 
         tracing::info!(
             channel = %ch_table_name,
@@ -309,7 +309,8 @@ pub async fn run(
         let mut ch_skipped_count: u64 = 0;
         let mut logged_skip_done = false;
 
-        for msg_result in chtable {
+        let mut stream = chtable.iter().await?;
+        while let Some(msg_result) = stream.next().await {
             if cancel_token.is_cancelled() {
                 tracing::info!(channel = %ch_table_name, "Shutdown requested, stopping message loop");
                 break;
@@ -334,7 +335,7 @@ pub async fn run(
                 );
             }
 
-            let ctx_str = appkvdb.get_msg_context(&msg)?;
+            let ctx_str = appkvdb.get_msg_context(&msg).await?;
 
             let client_ref = client;
             let extracts = extract::extract_for_embedding(

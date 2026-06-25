@@ -1,6 +1,5 @@
 use color_eyre::Report;
 use eyre::Result;
-use fjall::Database;
 use std::io::Stderr;
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
@@ -51,16 +50,9 @@ async fn main() -> Result<(), Report> {
         })
         .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/cache"));
 
-    let kvdbdir = projdir
-        .as_ref()
-        .and_then(|proj| Some(proj.data_dir().to_path_buf()))
-        .or_else(|| {
-            directories::BaseDirs::new().map(|base| base.data_dir().join("discord-msg-kb/kvdb"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/kvdb"));
-
-    tracing::trace!("Opening database at {kvdbdir:?}");
-    let db = Database::builder(&kvdbdir).open()?;
+    let object_store = std::sync::Arc::new(slatedb::object_store::memory::InMemory::new());
+    let db =
+        std::sync::Arc::new(slatedb::Db::open("/tmp/slatedb_full_example", object_store).await?);
     tracing::trace!("Database opened.");
 
     let appkvdb = AppKvDb { db };
@@ -127,10 +119,10 @@ async fn main() -> Result<(), Report> {
         init::Commands::Search { query } => commands::search::run(&appstate, query).await?,
 
         init::Commands::Export { output } => {
-            appstate.appkvdb.export_all(output)?;
+            appstate.appkvdb.export_all(output).await?;
         }
         init::Commands::Import { input } => {
-            appstate.appkvdb.import_all(input)?;
+            appstate.appkvdb.import_all(input).await?;
         }
     }
 

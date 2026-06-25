@@ -13,7 +13,7 @@ pub async fn run(
 ) -> Result<(), Report> {
     for chan_id in channel_ids {
         tracing::trace!("Accessing table for channel {}", chan_id);
-        let chtable = appkvdb.get_table(chan_id.to_string())?;
+        let chtable = appkvdb.get_table(chan_id.to_string()).await?;
         tracing::trace!("Table accessed.");
 
         let ch_info = client.get_channel(chan_id).await?;
@@ -23,15 +23,13 @@ pub async fn run(
                 .transpose()?;
 
         tracing::trace!("Determining last message ID...");
-        let mut lastmsg =
-            chtable
-                .get_oldest()?
-                .map(|o| o.id)
-                .unwrap_or(::discord::utils::unix_ms_to_snowflake(
-                    std::time::UNIX_EPOCH.elapsed()?.as_millis() as i64,
-                    0,
-                    0,
-                )?);
+        let mut lastmsg = chtable.get_oldest().await?.map(|o| o.id).unwrap_or(
+            ::discord::utils::unix_ms_to_snowflake(
+                std::time::UNIX_EPOCH.elapsed()?.as_millis() as i64,
+                0,
+                0,
+            )?,
+        );
         tracing::trace!("Last message ID determined: {}", lastmsg);
 
         while let msgs = client.get_messages_before(chan_id, lastmsg, 100).await?
@@ -48,7 +46,7 @@ pub async fn run(
             let msgbefore = ::discord::utils::snowflake_to_utc_datetime(last_id)?;
             tracing::trace!(msgcount = msgs.len(), before = %msgbefore, "Adding messages");
             for m in msgs {
-                chtable.set(m.id, m.into())?;
+                chtable.set(m.id, m.into()).await?;
             }
             lastmsg = last_id;
         }
