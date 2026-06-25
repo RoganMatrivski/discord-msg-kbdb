@@ -66,7 +66,7 @@ async fn main() -> Result<(), Report> {
     let appkvdb = AppKvDb { db };
 
     tracing::trace!("Initializing Discord client...");
-    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?, appkvdb.clone())?;
+    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
     tracing::trace!("Discord client initialized.");
 
     let token = CancellationToken::new();
