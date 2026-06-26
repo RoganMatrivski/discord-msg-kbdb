@@ -1,6 +1,8 @@
 use eyre::Context;
 use turso::Connection;
 
+use crate::msg_db::VectorStore;
+
 pub struct MsgDb {
     pub(crate) conn: Connection,
     // Keep the Database alive; dropping it closes the file.
@@ -113,6 +115,12 @@ CREATE TABLE IF NOT EXISTS sticker_items (
     format_type INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sticker_items_message_id ON sticker_items(message_id);
+
+CREATE TABLE IF NOT EXISTS message_embeddings (
+    message_id INTEGER PRIMARY KEY NOT NULL,
+    vector     BLOB    NOT NULL,
+    FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
 ";
 
 // ── MsgDb ─────────────────────────────────────────────────────────────────────
@@ -201,6 +209,14 @@ impl MsgDb {
             conn: &self.conn,
             channel_id,
         }
+    }
+
+    pub async fn push(&self) -> eyre::Result<()> {
+        self._db.push().await.wrap_err("Failed to push sync")
+    }
+
+    pub fn vectors<'db>(&'db self) -> VectorStore<'db> {
+        VectorStore::new(&self.conn)
     }
 }
 

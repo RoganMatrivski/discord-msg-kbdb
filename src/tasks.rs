@@ -46,7 +46,7 @@ async fn save_db(msg_ser: String) -> ApalisResult<u64> {
     Ok(msg_id)
 }
 
-async fn get_context(msg_id: u64) -> ApalisResult<String> {
+async fn get_id_context(msg_id: u64) -> ApalisResult<(u64, String)> {
     tracing::trace!("Get context");
     let msg = db()
         .await?
@@ -54,10 +54,10 @@ async fn get_context(msg_id: u64) -> ApalisResult<String> {
         .await?
         .wrap_err("Failed to get message")?;
 
-    Ok(msg.to_context_string())
+    Ok((msg.id.0, msg.to_context_string()))
 }
 
-async fn embed(msg_ctx: String) -> ApalisResult<()> {
+async fn embed((msg_id, msg_ctx): (u64, String)) -> ApalisResult<()> {
     tracing::trace!("Embedding");
     let msg_vec = tokio::task::spawn_blocking(|| async {
         tracing::trace!("Entering spawn_blocking");
@@ -67,7 +67,11 @@ async fn embed(msg_ctx: String) -> ApalisResult<()> {
     .await?
     .await?;
 
-    dbg!(msg_vec.len());
+    tracing::trace!(msg_vec_len = msg_vec.len());
+
+    let db = db().await?;
+    db.vectors().set(msg_id, msg_vec).await?;
+    db.push().await?;
 
     tracing::info!("Task done!");
 
@@ -80,7 +84,7 @@ pub async fn run(msg_ser: String) -> eyre::Result<()> {
     tracing::trace!("Setting up workflow");
     let flow = apalis_workflow::Workflow::new("asdf")
         .and_then(save_db)
-        .and_then(get_context)
+        .and_then(get_id_context)
         .and_then(embed);
 
     tracing::trace!("Setting up storage");

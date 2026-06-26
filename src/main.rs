@@ -70,7 +70,6 @@ async fn main() -> Result<(), Report> {
 
     //     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
     //     let ch = db.channel(832409585612095498);
-
     //     let msg = ch.get_oldest().await?;
 
     //     let msgs = client
@@ -85,13 +84,20 @@ async fn main() -> Result<(), Report> {
     //     db.close()?;
     // }
 
-    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
-    let msgs = client.get_messages(832409585612095498, 1).await?;
-    let msg = msgs.first().wrap_err("No discord message")?;
-    let msg_str = serde_json::to_string(&msg)?;
-    tasks::run(msg_str).await?;
+    let msg_str = {
+        let mut db = msg_db::controller::MsgDb::new().await?;
+        let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+        let ch = db.channel(832409585612095498);
+        let msg = ch.get_oldest().await?;
+        let msg = msg.wrap_err("No discord message")?;
+        let msgs = client
+            .get_messages_before(832409585612095498, msg.id.0, 1)
+            .await?;
+        let msg = msgs.first().wrap_err("No discord message")?;
 
-    return Ok(());
+        serde_json::to_string(&msg)?
+    };
+    tasks::run(msg_str).await?;
 
     let projdir = directories::ProjectDirs::from(APP_ID[0], APP_ID[1], APP_ID[2]);
 

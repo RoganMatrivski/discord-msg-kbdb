@@ -4,6 +4,51 @@ use ::discord;
 use eyre::Context;
 use turso::Connection;
 
+// ── Embedding ────────────────────────────────────────────────────────────────
+
+#[tracing::instrument(skip(conn, vector))]
+pub async fn save_message_embedding(
+    conn: &Connection,
+    message_id: u64,
+    vector: Vec<f32>,
+) -> eyre::Result<()> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for f in vector {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO message_embeddings (message_id, vector) VALUES (?1, ?2)",
+        turso::params![message_id as i64, bytes],
+    )
+    .await
+    .wrap_err("save_message_embedding")?;
+    Ok(())
+}
+
+pub async fn load_message_embedding(
+    conn: &Connection,
+    message_id: u64,
+) -> eyre::Result<Option<Vec<f32>>> {
+    let mut rows = conn
+        .query(
+            "SELECT embedding FROM message_embeddings WHERE message_id = ?1",
+            turso::params![message_id as i64],
+        )
+        .await?;
+
+    if let Some(row) = rows.next().await? {
+        let bytes: Vec<u8> = row.get(0)?;
+        let vector: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        Ok(Some(vector))
+    } else {
+        Ok(None)
+    }
+}
+
 // ── Save ──────────────────────────────────────────────────────────────────────
 
 pub async fn save(conn: &Connection, msg: discord::Message) -> eyre::Result<()> {

@@ -1,0 +1,41 @@
+pub struct VectorStore<'a> {
+    conn: &'a turso::Connection,
+}
+
+impl<'a> VectorStore<'a> {
+    pub fn new(conn: &'a turso::Connection) -> Self {
+        Self { conn }
+    }
+
+    pub async fn set(&self, message_id: u64, vector: Vec<f32>) -> eyre::Result<()> {
+        super::msg_fns::save_message_embedding(self.conn, message_id, vector).await
+    }
+
+    pub async fn nearest_to(
+        &self,
+        vector: Vec<f32>,
+        limit: usize,
+    ) -> eyre::Result<Vec<(u64, f32)>> {
+        let mut bytes = Vec::with_capacity(vector.len() * 4);
+        for &f in &vector {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT message_id, vector_distance(vector, ?1) as distance
+                 FROM message_embeddings
+                 ORDER BY distance
+                 LIMIT ?2",
+                turso::params![bytes, limit as i64],
+            )
+            .await?;
+
+        let mut results = Vec::new();
+        while let Some(row) = rows.next().await? {
+            results.push((row.get::<i64>(0)? as u64, row.get::<f64>(1)? as f32));
+        }
+        Ok(results)
+    }
+}
