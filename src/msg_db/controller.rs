@@ -117,6 +117,7 @@ CREATE INDEX IF NOT EXISTS sticker_items_message_id ON sticker_items(message_id)
 
 // ── MsgDb ─────────────────────────────────────────────────────────────────────
 
+#[allow(dead_code)]
 impl MsgDb {
     /// Open (or create) the local SQLite database.
     ///
@@ -201,7 +202,7 @@ impl MsgDb {
         self.channel(channel_id).get_newest().await
     }
 
-    pub fn channel(&self, channel_id: u64) -> ChannelMsgDb {
+    pub fn channel<'db>(&'db self, channel_id: u64) -> ChannelMsgDb<'db> {
         ChannelMsgDb {
             conn: &self.conn,
             channel_id,
@@ -214,6 +215,7 @@ pub struct ChannelMsgDb<'a> {
     pub(crate) channel_id: u64,
 }
 
+#[allow(dead_code)]
 impl<'a> ChannelMsgDb<'a> {
     pub async fn get_oldest(&self) -> eyre::Result<Option<::discord::Message>> {
         let id = query_single_id(
