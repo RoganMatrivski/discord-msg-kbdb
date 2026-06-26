@@ -15,7 +15,7 @@ impl<'a> VectorStore<'a> {
         &self,
         vector: Vec<f32>,
         limit: usize,
-    ) -> eyre::Result<Vec<(u64, f32)>> {
+    ) -> eyre::Result<Vec<discord::Message>> {
         let mut bytes = Vec::with_capacity(vector.len() * 4);
         for &f in &vector {
             bytes.extend_from_slice(&f.to_le_bytes());
@@ -34,7 +34,10 @@ impl<'a> VectorStore<'a> {
 
         let mut results = Vec::new();
         while let Some(row) = rows.next().await? {
-            results.push((row.get::<i64>(0)? as u64, row.get::<f64>(1)? as f32));
+            let message_id = row.get::<i64>(0)? as u64;
+            if let Some(msg) = super::msg_fns::load_message(self.conn, message_id).await? {
+                results.push(msg);
+            }
         }
         Ok(results)
     }
