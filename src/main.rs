@@ -1,5 +1,5 @@
 use color_eyre::Report;
-use eyre::Result;
+use eyre::{ContextCompat, Result};
 use std::io::Stderr;
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
@@ -10,6 +10,7 @@ mod accel;
 // mod commands;
 mod discord;
 mod init;
+mod msg_db;
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -19,6 +20,36 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub static MPB: LazyLock<ProgressBarLogWriter<Stderr>> =
     LazyLock::new(|| ProgressBarLogWriter::default());
+
+pub static APP_ID: [&str; 3] = ["com.github", "roganmatrivski", "discord-msg-kb"];
+
+pub struct AppDirectories {
+    pub data: std::path::PathBuf,
+    pub cache: std::path::PathBuf,
+}
+
+pub static APP_DIRECTORIES: LazyLock<AppDirectories> = LazyLock::new(|| {
+    let project_dir = directories::ProjectDirs::from(APP_ID[0], APP_ID[1], APP_ID[2]);
+    let cache = project_dir
+        .clone()
+        .and_then(|proj| Some(proj.cache_dir().to_path_buf()))
+        .or_else(|| {
+            directories::BaseDirs::new()
+                .map(|base| base.cache_dir().join(crate::APP_ID[2]).join("cache"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::APP_ID[2]).join("cache"));
+
+    let data = project_dir
+        .clone()
+        .and_then(|proj| Some(proj.data_dir().to_path_buf()))
+        .or_else(|| {
+            directories::BaseDirs::new()
+                .map(|base| base.data_dir().join(crate::APP_ID[2]).join("data"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::APP_ID[2]).join("data"));
+
+    AppDirectories { data, cache }
+});
 
 pub struct AppState {
     client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
@@ -32,7 +63,25 @@ async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
-    let projdir = directories::ProjectDirs::from("com.github", "roganmatrivski", "discord-msg-kb");
+    {
+        let mut db = msg_db::controller::MsgDb::new().await?;
+
+        let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+
+        let msgs = client.get_messages(832409585612095498, 1).await?;
+        let msg = msgs.first().wrap_err("No discord message")?;
+
+        db.add(msg.clone()).await?;
+        let msg = db.get_newest().await?;
+
+        dbg!(msg);
+
+        db.close().await?;
+    }
+
+    return Ok(());
+
+    let projdir = directories::ProjectDirs::from(APP_ID[0], APP_ID[1], APP_ID[2]);
 
     let cachedir = projdir
         .as_ref()
