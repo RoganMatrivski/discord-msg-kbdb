@@ -9,8 +9,10 @@ use crate::init::ProgressBarLogWriter;
 mod accel;
 // mod commands;
 mod discord;
+mod embedder;
 mod init;
 mod msg_db;
+mod tasks;
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -63,25 +65,31 @@ async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
-    {
-        let mut db = msg_db::controller::MsgDb::new().await?;
+    // {
+    //     let mut db = msg_db::controller::MsgDb::new().await?;
 
-        let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
-        let ch = db.channel(832409585612095498);
+    //     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+    //     let ch = db.channel(832409585612095498);
 
-        let msg = ch.get_oldest().await?;
+    //     let msg = ch.get_oldest().await?;
 
-        let msgs = client
-            .get_messages_before(832409585612095498, msg.unwrap().id, 1)
-            .await?;
-        let msg = msgs.first().wrap_err("No discord message")?;
+    //     let msgs = client
+    //         .get_messages_before(832409585612095498, msg.unwrap().id, 1)
+    //         .await?;
+    //     let msg = msgs.first().wrap_err("No discord message")?;
 
-        db.add(msg.clone()).await?;
+    //     db.add(msg.clone()).await?;
 
-        dbg!(msg);
+    //     dbg!(msg);
 
-        db.close()?;
-    }
+    //     db.close()?;
+    // }
+
+    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+    let msgs = client.get_messages(832409585612095498, 1).await?;
+    let msg = msgs.first().wrap_err("No discord message")?;
+    let msg_str = serde_json::to_string(&msg)?;
+    tasks::run(msg_str).await?;
 
     return Ok(());
 

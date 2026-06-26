@@ -162,18 +162,18 @@ impl MsgDb {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
-    pub async fn add(&mut self, msg: ::discord::Message) -> eyre::Result<()> {
+    pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
         super::msg_fns::save(&self.conn, msg).await?;
         self._db.push().await?;
         Ok(())
     }
 
-    pub async fn get(&mut self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
+    pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
         super::msg_fns::load_message(&self.conn, msg_id).await
     }
 
     pub async fn get_next(
-        &mut self,
+        &self,
         channel_id: u64,
         msg_id: u64,
     ) -> eyre::Result<Option<::discord::Message>> {
@@ -181,24 +181,18 @@ impl MsgDb {
     }
 
     pub async fn get_prev(
-        &mut self,
+        &self,
         channel_id: u64,
         msg_id: u64,
     ) -> eyre::Result<Option<::discord::Message>> {
         self.channel(channel_id).get_prev(msg_id).await
     }
 
-    pub async fn get_oldest(
-        &mut self,
-        channel_id: u64,
-    ) -> eyre::Result<Option<::discord::Message>> {
+    pub async fn get_oldest(&self, channel_id: u64) -> eyre::Result<Option<::discord::Message>> {
         self.channel(channel_id).get_oldest().await
     }
 
-    pub async fn get_newest(
-        &mut self,
-        channel_id: u64,
-    ) -> eyre::Result<Option<::discord::Message>> {
+    pub async fn get_newest(&self, channel_id: u64) -> eyre::Result<Option<::discord::Message>> {
         self.channel(channel_id).get_newest().await
     }
 
