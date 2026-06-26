@@ -34,7 +34,6 @@ impl From<discord::MessageType> for model::MessageKind {
             discord::MessageType::GuildInviteReminder => Self::GuildInviteReminder,
             discord::MessageType::ContextMenuCommand => Self::ContextMenuCommand,
             discord::MessageType::AutoModerationAction => Self::AutoModerationAction,
-            // Unknown falls back to Default; the raw discriminant is stored in kind_raw.
             discord::MessageType::Unknown(_) => Self::Default,
         }
     }
@@ -65,9 +64,6 @@ impl From<discord::User> for model::User {
             bot: u.bot,
             system: u.system,
             public_flags: u.public_flags,
-            // Deferred relation fields — populated by the ORM, not here.
-            messages: Default::default(),
-            mentions: Default::default(),
         }
     }
 }
@@ -82,7 +78,6 @@ impl From<discord::Guild> for model::Guild {
             icon: g.icon,
             owner_id: g.owner_id.map(|s| s.0),
             description: g.description,
-            channels: Default::default(),
         }
     }
 }
@@ -102,21 +97,17 @@ impl From<discord::Channel> for model::Channel {
             nsfw: c.nsfw,
             rate_limit_per_user: c.rate_limit_per_user,
             guild_id: c.guild_id.map(|s| s.0),
-            guild: Default::default(),
-            messages: Default::default(),
         }
     }
 }
 
 // ── Attachment ────────────────────────────────────────────────────────────────
 
-/// Needs the parent `message_id` since `discord::Attachment` doesn't carry it.
 impl model::Attachment {
     pub fn from_discord(a: discord::Attachment, message_id: u64) -> Self {
         Self {
             id: a.id.0,
             message_id,
-            message: Default::default(),
             filename: a.filename,
             description: a.description,
             content_type: a.content_type,
@@ -135,13 +126,11 @@ impl model::Attachment {
 
 // ── Reaction ──────────────────────────────────────────────────────────────────
 
-/// Needs the parent `message_id` for the same reason.
 impl model::Reaction {
     pub fn from_discord(r: discord::Reaction, message_id: u64) -> Self {
         Self {
-            id: Default::default(), // #[auto] — set by DB on insert
+            id: None, // assigned by DB AUTOINCREMENT
             message_id,
-            message: Default::default(),
             count: r.count,
             me: r.me,
             emoji: r.emoji.into(),
@@ -156,7 +145,6 @@ impl model::StickerItem {
         Self {
             id: s.id.0,
             message_id,
-            message: Default::default(),
             name: s.name,
             format_type: s.format_type,
         }
@@ -175,12 +163,9 @@ impl From<discord::Message> for model::Message {
         Self {
             id: m.id.0,
             channel_id: m.channel_id.0,
-            channel: Default::default(),
             guild_id: m.guild_id.map(|s| s.0),
             author_id: m.author.id.0,
-            author: Default::default(),
             content: m.content,
-            // `timestamp` is OffsetDateTime; .unix_timestamp() → seconds → ×1000 for ms.
             timestamp_ms: m.timestamp.unix_timestamp() * 1000,
             edited_timestamp_ms: m.edited_timestamp.map(|t| t.unix_timestamp() * 1000),
             tts: m.tts,
@@ -205,62 +190,6 @@ impl From<discord::Message> for model::Message {
             },
             poll_json: m.poll.as_ref().and_then(|p| serde_json::to_string(p).ok()),
             nonce_json: m.nonce.as_ref().and_then(|n| serde_json::to_string(n).ok()),
-            // Deferred child relations — insert separately after the message is saved.
-            attachments: Default::default(),
-            reactions: Default::default(),
-            mentions: Default::default(),
-            sticker_items: Default::default(),
-        }
-    }
-}
-
-// ── Helper: explode a discord::Message into all its DB rows ───────────────────
-
-/// Converts a `discord::Message` into the message row plus all its child rows,
-/// ready to insert in order: message → attachments, reactions, mentions, stickers.
-pub struct MessageRows {
-    pub message: model::Message,
-    pub attachments: Vec<model::Attachment>,
-    pub reactions: Vec<model::Reaction>,
-    /// User IDs for the mentions join table (create `MessageMention` rows after
-    /// you have confirmed the users exist in the `users` table).
-    pub mention_user_ids: Vec<u64>,
-    pub sticker_items: Vec<model::StickerItem>,
-}
-
-impl From<discord::Message> for MessageRows {
-    fn from(m: discord::Message) -> Self {
-        let message_id = m.id.0;
-
-        let attachments = m
-            .attachments
-            .iter()
-            .cloned()
-            .map(|a| model::Attachment::from_discord(a, message_id))
-            .collect();
-
-        let reactions = m
-            .reactions
-            .iter()
-            .cloned()
-            .map(|r| model::Reaction::from_discord(r, message_id))
-            .collect();
-
-        let mention_user_ids = m.mentions.iter().map(|u| u.id.0).collect();
-
-        let sticker_items = m
-            .sticker_items
-            .iter()
-            .cloned()
-            .map(|s| model::StickerItem::from_discord(s, message_id))
-            .collect();
-
-        MessageRows {
-            message: m.into(),
-            attachments,
-            reactions,
-            mention_user_ids,
-            sticker_items,
         }
     }
 }

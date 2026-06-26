@@ -38,7 +38,6 @@ impl From<model::MessageKind> for discord::MessageType {
     }
 }
 
-/// Resolves `kind` + `kind_raw` back into a `MessageType`, recovering `Unknown(n)`.
 fn resolve_message_type(kind: model::MessageKind, kind_raw: Option<u8>) -> discord::MessageType {
     if let Some(n) = kind_raw {
         discord::MessageType::Unknown(n)
@@ -156,25 +155,14 @@ impl From<model::StickerItem> for discord::StickerItem {
 }
 
 // ── Message ───────────────────────────────────────────────────────────────────
-//
-// The model splits child collections (attachments, reactions, mentions,
-// sticker_items) into separate tables, so they aren't available on the
-// `model::Message` itself without DB queries. `IntoDiscordMessage` lets callers
-// supply those resolved collections explicitly when they have them.
 
 pub struct IntoDiscordMessage {
     pub message: model::Message,
-    /// Loaded from DB; maps to `discord::Message::author`
     pub author: model::User,
-    /// Loaded from DB via `message.attachments()`
     pub attachments: Vec<model::Attachment>,
-    /// Loaded from DB via `message.reactions()`
     pub reactions: Vec<model::Reaction>,
-    /// Loaded from DB via `message.mentions()` → user join
     pub mention_users: Vec<model::User>,
-    /// Loaded from DB via `message.sticker_items()`
     pub sticker_items: Vec<model::StickerItem>,
-    /// Optionally loaded — the replied-to message, boxed to avoid recursion
     pub referenced_message: Option<Box<discord::Message>>,
 }
 
@@ -230,7 +218,7 @@ impl From<IntoDiscordMessage> for discord::Message {
                 .into_iter()
                 .map(discord::Snowflake)
                 .collect(),
-            mention_channels: vec![], // not stored — Discord only sends these on crossposted messages
+            mention_channels: vec![],
             attachments: row.attachments.into_iter().map(Into::into).collect(),
             embeds,
             reactions: row.reactions.into_iter().map(Into::into).collect(),
@@ -238,18 +226,18 @@ impl From<IntoDiscordMessage> for discord::Message {
             pinned: m.pinned,
             webhook_id: m.webhook_id.map(discord::Snowflake),
             kind,
-            activity: None,    // not stored
-            application: None, // not stored
+            activity: None,
+            application: None,
             application_id: m.application_id.map(discord::Snowflake),
             flags: m.flags,
-            message_reference: None, // not stored — only the FK is; reconstruct if needed
-            message_snapshots: vec![], // not stored
+            message_reference: None,
+            message_snapshots: vec![],
             referenced_message: row.referenced_message,
-            interaction_metadata: None, // not stored
-            thread: None,               // not stored
+            interaction_metadata: None,
+            thread: None,
             components,
             sticker_items: row.sticker_items.into_iter().map(Into::into).collect(),
-            position: None, // not stored
+            position: None,
             poll,
         }
     }

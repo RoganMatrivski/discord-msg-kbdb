@@ -67,16 +67,20 @@ async fn main() -> Result<(), Report> {
         let mut db = msg_db::controller::MsgDb::new().await?;
 
         let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+        let ch = db.channel(832409585612095498);
 
-        let msgs = client.get_messages(832409585612095498, 1).await?;
+        let msg = ch.get_oldest().await?;
+
+        let msgs = client
+            .get_messages_before(832409585612095498, msg.unwrap().id, 1)
+            .await?;
         let msg = msgs.first().wrap_err("No discord message")?;
 
         db.add(msg.clone()).await?;
-        let msg = db.get_newest().await?;
 
         dbg!(msg);
 
-        db.close().await?;
+        db.close()?;
     }
 
     return Ok(());

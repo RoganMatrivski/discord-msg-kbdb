@@ -1,14 +1,16 @@
 use super::model;
 use super::to_discord::IntoDiscordMessage;
 use ::discord;
+use eyre::Context;
+use turso::Connection;
 
-// ── Cleaner save ──────────────────────────────────────────────────────────────
+// ── Save ──────────────────────────────────────────────────────────────────────
 
-pub async fn save(db: &mut toasty::Db, msg: discord::Message) -> toasty::Result<()> {
+pub async fn save(conn: &Connection, msg: discord::Message) -> eyre::Result<()> {
     let message_id = msg.id.0;
 
     // Extract child data before consuming msg
-    let author: model::User = msg.author.clone().into();
+    let author = model::User::from(msg.author.clone());
     let attachments: Vec<model::Attachment> = msg
         .attachments
         .iter()
@@ -35,197 +37,407 @@ pub async fn save(db: &mut toasty::Db, msg: discord::Message) -> toasty::Result<
         .map(|s| model::StickerItem::from_discord(s, message_id))
         .collect();
 
-    // Convert the message itself
-    let db_msg: model::Message = msg.into();
+    let db_msg = model::Message::from(msg);
 
-    // 1. Upsert author (and any mentioned users) — must exist before message FK
-    upsert_user(db, author).await?;
-    for user in mention_users {
-        upsert_user(db, user).await?;
+    // 1. Upsert author + mentioned users (FK must exist before message row)
+    upsert_user(conn, &author).await?;
+    for u in &mention_users {
+        upsert_user(conn, u).await?;
     }
 
-    // 2. Insert message
-    toasty::create!(model::Message {
-        id: db_msg.id,
-        channel_id: db_msg.channel_id,
-        guild_id: db_msg.guild_id,
-        author_id: db_msg.author_id,
-        content: &db_msg.content,
-        timestamp_ms: db_msg.timestamp_ms,
-        edited_timestamp_ms: db_msg.edited_timestamp_ms,
-        tts: db_msg.tts,
-        mention_everyone: db_msg.mention_everyone,
-        pinned: db_msg.pinned,
-        webhook_id: db_msg.webhook_id,
-        kind: db_msg.kind,
-        kind_raw: db_msg.kind_raw,
-        application_id: db_msg.application_id,
-        flags: db_msg.flags,
-        referenced_message_id: db_msg.referenced_message_id,
-        mention_role_ids: db_msg.mention_role_ids,
-        embeds_json: db_msg.embeds_json,
-        components_json: db_msg.components_json,
-        poll_json: db_msg.poll_json,
-        nonce_json: db_msg.nonce_json,
-    })
-    .exec(db)
-    .await?;
+    // 2. Insert message (INSERT OR IGNORE — idempotent)
+    let role_ids_json =
+        serde_json::to_string(&db_msg.mention_role_ids).unwrap_or_else(|_| "[]".to_string());
 
-    // 3. Insert attachments
-    for a in attachments {
-        toasty::create!(model::Attachment {
-            id: a.id,
-            message_id: a.message_id,
-            filename: &a.filename,
-            description: a.description,
-            content_type: a.content_type,
-            size: a.size,
-            url: &a.url,
-            proxy_url: &a.proxy_url,
-            height: a.height,
-            width: a.width,
-            ephemeral: a.ephemeral,
-            duration_secs: a.duration_secs,
-            waveform: a.waveform,
-            flags: a.flags,
-        })
-        .exec(db)
-        .await?;
+    conn.execute(
+        "INSERT OR IGNORE INTO messages (
+            id, channel_id, guild_id, author_id, content,
+            timestamp_ms, edited_timestamp_ms,
+            tts, mention_everyone, pinned,
+            webhook_id, kind, kind_raw, application_id, flags,
+            referenced_message_id, mention_role_ids,
+            embeds_json, components_json, poll_json, nonce_json
+        ) VALUES (
+            ?1,  ?2,  ?3,  ?4,  ?5,
+            ?6,  ?7,
+            ?8,  ?9,  ?10,
+            ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17,
+            ?18, ?19, ?20, ?21
+        )",
+        turso::params![
+            db_msg.id as i64,
+            db_msg.channel_id as i64,
+            db_msg.guild_id.map(|v| v as i64),
+            db_msg.author_id as i64,
+            db_msg.content.as_str(),
+            db_msg.timestamp_ms,
+            db_msg.edited_timestamp_ms,
+            db_msg.tts as i64,
+            db_msg.mention_everyone as i64,
+            db_msg.pinned as i64,
+            db_msg.webhook_id.map(|v| v as i64),
+            db_msg.kind.to_discriminant(),
+            db_msg.kind_raw.map(|v| v as i64),
+            db_msg.application_id.map(|v| v as i64),
+            db_msg.flags.map(|v| v as i64),
+            db_msg.referenced_message_id.map(|v| v as i64),
+            role_ids_json.as_str(),
+            db_msg.embeds_json.as_deref(),
+            db_msg.components_json.as_deref(),
+            db_msg.poll_json.as_deref(),
+            db_msg.nonce_json.as_deref(),
+        ],
+    )
+    .await
+    .wrap_err("insert message")?;
+
+    // 3. Attachments
+    for a in &attachments {
+        conn.execute(
+            "INSERT OR IGNORE INTO attachments (
+                id, message_id, filename, description, content_type,
+                size, url, proxy_url, height, width,
+                ephemeral, duration_secs, waveform, flags
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            turso::params![
+                a.id as i64,
+                a.message_id as i64,
+                a.filename.as_str(),
+                a.description.as_deref(),
+                a.content_type.as_deref(),
+                a.size as i64,
+                a.url.as_str(),
+                a.proxy_url.as_str(),
+                a.height.map(|v| v as i64),
+                a.width.map(|v| v as i64),
+                a.ephemeral.map(|v| v as i64),
+                a.duration_secs.map(|v| v as f64),
+                a.waveform.as_deref(),
+                a.flags.map(|v| v as i64),
+            ],
+        )
+        .await
+        .wrap_err("insert attachment")?;
     }
 
-    // 4. Insert reactions
-    for r in reactions {
-        toasty::create!(model::Reaction {
-            message_id: r.message_id,
-            count: r.count,
-            me: r.me,
-            emoji: r.emoji,
-        })
-        .exec(db)
-        .await?;
+    // 4. Reactions
+    for r in &reactions {
+        conn.execute(
+            "INSERT INTO reactions (message_id, count, me, emoji_id, emoji_name, emoji_animated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            turso::params![
+                r.message_id as i64,
+                r.count as i64,
+                r.me as i64,
+                r.emoji.id.map(|v| v as i64),
+                r.emoji.name.as_deref(),
+                r.emoji.animated.map(|v| v as i64),
+            ],
+        )
+        .await
+        .wrap_err("insert reaction")?;
     }
 
-    // 5. Insert mention join rows
-    for user_id in mention_user_ids {
-        toasty::create!(model::MessageMention {
-            message_id,
-            user_id,
-        })
-        .exec(db)
-        .await?;
+    // 5. Mention join rows
+    for user_id in &mention_user_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO message_mentions (message_id, user_id) VALUES (?1, ?2)",
+            turso::params![message_id as i64, *user_id as i64],
+        )
+        .await
+        .wrap_err("insert mention")?;
     }
 
-    // 6. Insert sticker items
-    for s in sticker_items {
-        toasty::create!(model::StickerItem {
-            id: s.id,
-            message_id: s.message_id,
-            name: &s.name,
-            format_type: s.format_type,
-        })
-        .exec(db)
-        .await?;
+    // 6. Sticker items
+    for s in &sticker_items {
+        conn.execute(
+            "INSERT OR IGNORE INTO sticker_items (id, message_id, name, format_type)
+             VALUES (?1, ?2, ?3, ?4)",
+            turso::params![
+                s.id as i64,
+                s.message_id as i64,
+                s.name.as_str(),
+                s.format_type as i64,
+            ],
+        )
+        .await
+        .wrap_err("insert sticker_item")?;
     }
 
     Ok(())
 }
 
-/// Insert a user, ignoring duplicate key errors (simple upsert stand-in).
-async fn upsert_user(db: &mut toasty::Db, u: model::User) -> toasty::Result<()> {
-    let res = toasty::create!(model::User {
-        id: u.id,
-        username: &u.username,
-        discriminator: u.discriminator,
-        global_name: u.global_name,
-        avatar: u.avatar,
-        bot: u.bot,
-        system: u.system,
-        public_flags: u.public_flags,
-    })
-    .exec(db)
-    .await;
-
-    match res {
-        Ok(_) => Ok(()),
-        Err(e) if is_duplicate(&e) => Ok(()), // already exists, that's fine
-        Err(e) => Err(e),
-    }
-}
-
-fn is_duplicate(e: &toasty::Error) -> bool {
-    // Toasty surfaces constraint violations as Error::DriverOperationFailed;
-    // check the message until Toasty exposes a typed variant for this.
-    e.to_string().contains("UNIQUE constraint failed") || e.to_string().contains("duplicate key")
+async fn upsert_user(conn: &Connection, u: &model::User) -> eyre::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO users
+         (id, username, discriminator, global_name, avatar, bot, system, public_flags)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        turso::params![
+            u.id as i64,
+            u.username.as_str(),
+            u.discriminator.as_deref(),
+            u.global_name.as_deref(),
+            u.avatar.as_deref(),
+            u.bot as i64,
+            u.system as i64,
+            u.public_flags.map(|v| v as i64),
+        ],
+    )
+    .await
+    .wrap_err("upsert user")?;
+    Ok(())
 }
 
 // ── Load ──────────────────────────────────────────────────────────────────────
+
 pub async fn load_message(
-    db: &mut toasty::Db,
+    conn: &Connection,
     message_id: u64,
-) -> toasty::Result<Option<discord::Message>> {
-    // 1. Load the message row — None if not found
-    let Some(msg) = model::Message::filter_by_id(message_id)
-        .first()
-        .exec(db)
-        .await?
-    else {
-        return Ok(None);
+) -> eyre::Result<Option<discord::Message>> {
+    // 1. Message row
+    let msg = {
+        let mut rows = conn
+            .query(
+                "SELECT id, channel_id, guild_id, author_id, content,
+                        timestamp_ms, edited_timestamp_ms,
+                        tts, mention_everyone, pinned,
+                        webhook_id, kind, kind_raw, application_id, flags,
+                        referenced_message_id, mention_role_ids,
+                        embeds_json, components_json, poll_json, nonce_json
+                 FROM messages WHERE id = ?1 LIMIT 1",
+                turso::params![message_id as i64],
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => row_to_message(&row)?,
+            None => return Ok(None),
+        }
     };
 
-    // 2. Load the author
-    let author = model::User::get_by_id(db, &msg.author_id).await?;
+    // 2. Author
+    let author = load_user(conn, msg.author_id)
+        .await?
+        .ok_or_else(|| eyre::eyre!("author {} not found for message {}", msg.author_id, msg.id))?;
 
-    // 3. Load child collections
-    let attachments = msg.attachments().exec(db).await?;
-    let reactions = msg.reactions().exec(db).await?;
-    let stickers = msg.sticker_items().exec(db).await?;
+    // 3. Attachments
+    let attachments = {
+        let mut rows = conn
+            .query(
+                "SELECT id, message_id, filename, description, content_type,
+                        size, url, proxy_url, height, width,
+                        ephemeral, duration_secs, waveform, flags
+                 FROM attachments WHERE message_id = ?1",
+                turso::params![message_id as i64],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_attachment(&row)?);
+        }
+        out
+    };
 
-    // 4. Load mentioned users via the join table
-    let mention_rows = msg.mentions().exec(db).await?;
-    let mut mention_users = Vec::with_capacity(mention_rows.len());
-    for row in mention_rows {
-        mention_users.push(model::User::get_by_id(db, &row.user_id).await?);
-    }
+    // 4. Reactions
+    let reactions = {
+        let mut rows = conn
+            .query(
+                "SELECT id, message_id, count, me, emoji_id, emoji_name, emoji_animated
+                 FROM reactions WHERE message_id = ?1",
+                turso::params![message_id as i64],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_reaction(&row)?);
+        }
+        out
+    };
 
-    // 5. Optionally load the referenced message — None if it was deleted
+    // 5. Mentioned users (via join table)
+    let mention_users = {
+        let mut rows = conn
+            .query(
+                "SELECT u.id, u.username, u.discriminator, u.global_name, u.avatar,
+                        u.bot, u.system, u.public_flags
+                 FROM users u
+                 JOIN message_mentions mm ON mm.user_id = u.id
+                 WHERE mm.message_id = ?1",
+                turso::params![message_id as i64],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_user(&row)?);
+        }
+        out
+    };
+
+    // 6. Sticker items
+    let sticker_items = {
+        let mut rows = conn
+            .query(
+                "SELECT id, message_id, name, format_type
+                 FROM sticker_items WHERE message_id = ?1",
+                turso::params![message_id as i64],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_sticker(&row)?);
+        }
+        out
+    };
+
+    // 7. Referenced message (recursive, boxed to avoid infinite size)
     let referenced_message = if let Some(ref_id) = msg.referenced_message_id {
-        Box::pin(load_message(db, ref_id)).await?.map(Box::new)
+        Box::pin(load_message(conn, ref_id)).await?.map(Box::new)
     } else {
         None
     };
 
-    // 6. Assemble and convert
     let discord_msg = discord::Message::from(IntoDiscordMessage {
         message: msg,
         author,
         attachments,
         reactions,
         mention_users,
-        sticker_items: stickers,
+        sticker_items,
         referenced_message,
     });
 
     Ok(Some(discord_msg))
 }
 
-// ── Load a batch ──────────────────────────────────────────────────────────────
-
 pub async fn load_messages_in_channel(
-    db: &mut toasty::Db,
+    conn: &Connection,
     channel_id: u64,
     limit: usize,
-) -> toasty::Result<Vec<discord::Message>> {
-    let rows = model::Message::filter(model::Message::fields().channel_id().eq(channel_id))
-        .order_by(model::Message::fields().id().desc())
-        .limit(limit)
-        .exec(db)
+) -> eyre::Result<Vec<discord::Message>> {
+    let mut rows = conn
+        .query(
+            "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2",
+            turso::params![channel_id as i64, limit as i64],
+        )
         .await?;
 
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(msg) = load_message(db, row.id).await? {
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get::<i64>(0)? as u64);
+    }
+
+    let mut result = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(msg) = load_message(conn, id).await? {
             result.push(msg);
         }
     }
     Ok(result)
+}
+
+// ── Row mappers ───────────────────────────────────────────────────────────────
+//
+// turso::Row::get::<T>(idx) — T must implement turso_core::types::FromValue.
+// Supported: i64, f64, String, Option<i64>, Option<f64>, Option<String>.
+// bool and u64 are not native; cast via i64.
+
+fn row_to_message(row: &turso::Row) -> eyre::Result<model::Message> {
+    let role_ids_json: Option<String> = row.get(16)?;
+    let mention_role_ids: Vec<u64> = role_ids_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    Ok(model::Message {
+        id: row.get::<i64>(0)? as u64,
+        channel_id: row.get::<i64>(1)? as u64,
+        guild_id: row.get::<Option<i64>>(2)?.map(|v| v as u64),
+        author_id: row.get::<i64>(3)? as u64,
+        content: row.get(4)?,
+        timestamp_ms: row.get(5)?,
+        edited_timestamp_ms: row.get(6)?,
+        tts: row.get::<i64>(7)? != 0,
+        mention_everyone: row.get::<i64>(8)? != 0,
+        pinned: row.get::<i64>(9)? != 0,
+        webhook_id: row.get::<Option<i64>>(10)?.map(|v| v as u64),
+        kind: model::MessageKind::from_discriminant(row.get(11)?),
+        kind_raw: row.get::<Option<i64>>(12)?.map(|v| v as u8),
+        application_id: row.get::<Option<i64>>(13)?.map(|v| v as u64),
+        flags: row.get::<Option<i64>>(14)?.map(|v| v as u64),
+        referenced_message_id: row.get::<Option<i64>>(15)?.map(|v| v as u64),
+        mention_role_ids,
+        embeds_json: row.get(17)?,
+        components_json: row.get(18)?,
+        poll_json: row.get(19)?,
+        nonce_json: row.get(20)?,
+    })
+}
+
+fn row_to_user(row: &turso::Row) -> eyre::Result<model::User> {
+    Ok(model::User {
+        id: row.get::<i64>(0)? as u64,
+        username: row.get(1)?,
+        discriminator: row.get(2)?,
+        global_name: row.get(3)?,
+        avatar: row.get(4)?,
+        bot: row.get::<i64>(5)? != 0,
+        system: row.get::<i64>(6)? != 0,
+        public_flags: row.get::<Option<i64>>(7)?.map(|v| v as u64),
+    })
+}
+
+fn row_to_attachment(row: &turso::Row) -> eyre::Result<model::Attachment> {
+    Ok(model::Attachment {
+        id: row.get::<i64>(0)? as u64,
+        message_id: row.get::<i64>(1)? as u64,
+        filename: row.get(2)?,
+        description: row.get(3)?,
+        content_type: row.get(4)?,
+        size: row.get::<i64>(5)? as u64,
+        url: row.get(6)?,
+        proxy_url: row.get(7)?,
+        height: row.get::<Option<i64>>(8)?.map(|v| v as u32),
+        width: row.get::<Option<i64>>(9)?.map(|v| v as u32),
+        ephemeral: row.get::<Option<i64>>(10)?.map(|v| v != 0),
+        duration_secs: row.get::<Option<f64>>(11)?.map(|v| v as f32),
+        waveform: row.get(12)?,
+        flags: row.get::<Option<i64>>(13)?.map(|v| v as u64),
+    })
+}
+
+fn row_to_reaction(row: &turso::Row) -> eyre::Result<model::Reaction> {
+    Ok(model::Reaction {
+        id: Some(row.get::<i64>(0)? as u64),
+        message_id: row.get::<i64>(1)? as u64,
+        count: row.get::<i64>(2)? as u32,
+        me: row.get::<i64>(3)? != 0,
+        emoji: model::PartialEmoji {
+            id: row.get::<Option<i64>>(4)?.map(|v| v as u64),
+            name: row.get(5)?,
+            animated: row.get::<Option<i64>>(6)?.map(|v| v != 0),
+        },
+    })
+}
+
+fn row_to_sticker(row: &turso::Row) -> eyre::Result<model::StickerItem> {
+    Ok(model::StickerItem {
+        id: row.get::<i64>(0)? as u64,
+        message_id: row.get::<i64>(1)? as u64,
+        name: row.get(2)?,
+        format_type: row.get::<i64>(3)? as u8,
+    })
+}
+
+async fn load_user(conn: &Connection, user_id: u64) -> eyre::Result<Option<model::User>> {
+    let mut rows = conn
+        .query(
+            "SELECT id, username, discriminator, global_name, avatar, bot, system, public_flags
+             FROM users WHERE id = ?1 LIMIT 1",
+            turso::params![user_id as i64],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(row_to_user(&row)?)),
+        None => Ok(None),
+    }
 }
