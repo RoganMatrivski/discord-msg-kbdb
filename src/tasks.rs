@@ -8,51 +8,11 @@ use tokio::sync::{Mutex, OnceCell};
 use apalis::prelude::*;
 use apalis_postgres::*;
 
+use crate::statics::*;
+
 use crate::{
     APP_DIRECTORIES, discord::ReqwestHttpClient, embedder::Embedder, msg_db::controller::MsgDb,
 };
-
-static DB: OnceLock<Mutex<MsgDb>> = OnceLock::new();
-
-pub async fn db() -> eyre::Result<tokio::sync::MutexGuard<'static, MsgDb>> {
-    let mutex = DB.get_or_init(|| {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                tracing::trace!("Init DB");
-                let db = MsgDb::new().await.expect("Failed to initialize DB");
-                Mutex::new(db)
-            })
-        })
-    });
-
-    Ok(mutex.lock().await)
-}
-
-static DISCORD_CLIENT: OnceCell<DiscordClient<ReqwestHttpClient>> = OnceCell::const_new();
-pub async fn discord_client() -> eyre::Result<&'static DiscordClient<ReqwestHttpClient>> {
-    DISCORD_CLIENT
-        .get_or_try_init(|| async {
-            crate::discord::get_client(std::env::var("DISCORD_TOKEN")?).map_err(|e| {
-                tracing::error!(error = ?e, "Failed to initialize Discord client");
-                e
-            })
-        })
-        .await
-}
-
-static EMBEDDER: OnceLock<Mutex<Embedder>> = OnceLock::new();
-async fn embedder() -> &'static Mutex<Embedder> {
-    tracing::trace!("Init embedder");
-    EMBEDDER.get_or_init(|| {
-        {
-            let embed_opt = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-                .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
-                // .with_execution_providers(execution_providers_for(accel))
-                .with_show_download_progress(true);
-            Mutex::new(Embedder::new(embed_opt).expect("Failed initializing embedder"))
-        }
-    })
-}
 
 type ApalisResult<T> = Result<T, BoxDynError>;
 

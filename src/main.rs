@@ -12,6 +12,7 @@ mod discord;
 mod embedder;
 mod init;
 mod msg_db;
+mod statics;
 mod tasks;
 
 // Avoid musl's default allocator due to lackluster performance
