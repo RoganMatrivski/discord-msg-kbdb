@@ -5,8 +5,8 @@ pub async fn run(q: impl std::fmt::Display) -> eyre::Result<()> {
     let vec_q = embedder.embed(query)?;
     let nearest = db.vectors().nearest_to(vec_q, 5).await?;
 
-    for doc in nearest {
-        println!("{doc}\n\n");
+    for (doc, dst) in nearest {
+        println!("DISTANCE: {dst} | {doc}\n\n");
     }
 
     Ok(())
