@@ -60,33 +60,33 @@ async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
-    tasks::run([727551524972265526]).await?;
-
     match args.command {
         init::Commands::Fetch { channel_ids } => {
             tasks::run(channel_ids).await?;
         }
-        init::Commands::Search { query } => todo!(),
+        init::Commands::Search { query } => {
+            commands::search::run(query).await?;
+        }
     }
 
-    let token = CancellationToken::new();
-    let token_signal = token.clone();
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).unwrap();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = sigterm.recv() => {},
-            }
-        }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await.unwrap();
+    // let token = CancellationToken::new();
+    // let token_signal = token.clone();
+    // tokio::spawn(async move {
+    //     #[cfg(unix)]
+    //     {
+    //         use tokio::signal::unix::{SignalKind, signal};
+    //         let mut sigterm = signal(SignalKind::terminate()).unwrap();
+    //         tokio::select! {
+    //             _ = tokio::signal::ctrl_c() => {},
+    //             _ = sigterm.recv() => {},
+    //         }
+    //     }
+    //     #[cfg(not(unix))]
+    //     tokio::signal::ctrl_c().await.unwrap();
 
-        tracing::info!("Shutdown signal received, finishing current batch...");
-        token_signal.cancel();
-    });
+    //     tracing::info!("Shutdown signal received, finishing current batch...");
+    //     token_signal.cancel();
+    // });
 
     Ok(())
 }

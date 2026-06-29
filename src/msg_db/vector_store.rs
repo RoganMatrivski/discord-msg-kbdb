@@ -24,7 +24,7 @@ impl<'a> VectorStore<'a> {
         let mut rows = self
             .conn
             .query(
-                "SELECT message_id, vector_distance(vector, ?1) as distance
+                "SELECT message_id, vector_distance_cos(vector, ?1) as distance
                  FROM message_embeddings
                  ORDER BY distance
                  LIMIT ?2",
