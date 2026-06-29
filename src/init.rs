@@ -16,26 +16,17 @@ pub struct Args {
 pub enum Commands {
     /// Fetch messages from specified channels
     Fetch {
-        /// Channel IDs to fetch
-        #[arg(value_parser = clap::value_parser!(u64))]
-        channel_ids: Vec<u64>,
-    },
-    /// Run embedding process
-    Embed {
         /// Use GPU acceleration (only available if built with `--features accel`)
         #[cfg(feature = "accel")]
         #[arg(short, long)]
         accel: bool,
+
+        /// Channel IDs to fetch
+        #[arg(value_parser = clap::value_parser!(u64))]
+        channel_ids: Vec<u64>,
     },
     Search {
         query: String,
-    },
-
-    Export {
-        output: std::path::PathBuf,
-    },
-    Import {
-        input: std::path::PathBuf,
     },
 }
 

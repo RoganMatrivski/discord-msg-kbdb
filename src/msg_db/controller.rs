@@ -150,9 +150,7 @@ impl MsgDb {
         .await
         .wrap_err("Failed to open turso database")?;
 
-        if !db.pull().await? {
-            tracing::warn!("Failed to pull changes from database");
-        }
+        db.pull().await?;
 
         let conn = db
             .connect()
@@ -170,13 +168,26 @@ impl MsgDb {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
-    pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
+    pub async fn add_nopush(&self, msg: ::discord::Message) -> eyre::Result<()> {
+        tracing::trace!(msg_id = msg.id.0, "Saving message");
         super::msg_fns::save(&self.conn, msg).await?;
+        tracing::trace!("Done!");
+        Ok(())
+    }
+
+    pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
+        // tracing::trace!("Pulling for changes");
+        // self._db.pull().await?;
+        tracing::trace!(msg_id = msg.id.0, "Saving message");
+        super::msg_fns::save(&self.conn, msg).await?;
+        tracing::trace!("Pushing changes");
         self._db.push().await?;
+        tracing::trace!("Done!");
         Ok(())
     }
 
     pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
+        self._db.pull().await?;
         super::msg_fns::load_message(&self.conn, msg_id).await
     }
 

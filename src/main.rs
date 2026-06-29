@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::init::ProgressBarLogWriter;
 
 mod accel;
-// mod commands;
+mod commands;
 mod discord;
 mod embedder;
 mod init;
@@ -53,67 +53,20 @@ pub static APP_DIRECTORIES: LazyLock<AppDirectories> = LazyLock::new(|| {
     AppDirectories { data, cache }
 });
 
-pub struct AppState {
-    client: ::discord::DiscordClient<discord::ReqwestHttpClient>,
-    cachedir: std::path::PathBuf,
-    cancel_token: CancellationToken,
-}
-
 #[tracing::instrument]
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<(), Report> {
     let args = init::initialize()?;
     tracing::trace!("Initializing application...");
 
-    // {
-    //     let mut db = msg_db::controller::MsgDb::new().await?;
+    tasks::run([727551524972265526]).await?;
 
-    //     let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
-    //     let ch = db.channel(832409585612095498);
-    //     let msg = ch.get_oldest().await?;
-
-    //     let msgs = client
-    //         .get_messages_before(832409585612095498, msg.unwrap().id, 1)
-    //         .await?;
-    //     let msg = msgs.first().wrap_err("No discord message")?;
-
-    //     db.add(msg.clone()).await?;
-
-    //     dbg!(msg);
-
-    //     db.close()?;
-    // }
-
-    let msg_str = {
-        let mut db = msg_db::controller::MsgDb::new().await?;
-        let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
-        let ch = db.channel(832409585612095498);
-        let msg = ch.get_oldest().await?;
-        let msg = msg.wrap_err("No discord message")?;
-        let msgs = client
-            .get_messages_before(832409585612095498, msg.id.0, 1)
-            .await?;
-        let msg = msgs.first().wrap_err("No discord message")?;
-
-        serde_json::to_string(&msg)?
-    };
-    tasks::run(msg_str).await?;
-
-    let projdir = directories::ProjectDirs::from(APP_ID[0], APP_ID[1], APP_ID[2]);
-
-    let cachedir = projdir
-        .as_ref()
-        .and_then(|proj| Some(proj.cache_dir().to_path_buf()))
-        .or_else(|| {
-            directories::BaseDirs::new().map(|base| base.cache_dir().join("discord-msg-kb/cache"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("discord-msg-kb/cache"));
-
-    // let appkvdb = AppKvDb { db };
-
-    tracing::trace!("Initializing Discord client...");
-    let client = discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
-    tracing::trace!("Discord client initialized.");
+    match args.command {
+        init::Commands::Fetch { channel_ids } => {
+            tasks::run(channel_ids).await?;
+        }
+        init::Commands::Search { query } => todo!(),
+    }
 
     let token = CancellationToken::new();
     let token_signal = token.clone();
@@ -133,50 +86,6 @@ async fn main() -> Result<(), Report> {
         tracing::info!("Shutdown signal received, finishing current batch...");
         token_signal.cancel();
     });
-
-    // let embedder = embedding::Embedder::new(
-    //     fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-    //         .with_cache_dir(cachedir.clone())
-    //         // .with_execution_providers(execution_providers_for(accel))
-    //         .with_show_download_progress(true),
-    // )?;
-
-    // let embedder = std::sync::Arc::new(tokio::sync::Mutex::new(embedder));
-
-    let appstate = AppState {
-        cachedir: cachedir.clone(),
-        client,
-        cancel_token: token,
-    };
-
-    // match args.command {
-    //     init::Commands::Fetch { channel_ids } => {
-    //         commands::fetch::run(&appstate, channel_ids).await?;
-    //     }
-    //     init::Commands::Embed {
-    //         #[cfg(feature = "accel")]
-    //         accel,
-    //     } => {
-    //         #[cfg(feature = "accel")]
-    //         let accel_mode = if accel {
-    //             accel::Accel::Gpu
-    //         } else {
-    //             accel::Accel::Cpu
-    //         };
-    //         #[cfg(not(feature = "accel"))]
-    //         let accel_mode = accel::Accel::Cpu;
-
-    //         commands::embed::run(&appstate, accel_mode).await?;
-    //     }
-    //     init::Commands::Search { query } => commands::search::run(&appstate, query).await?,
-
-    //     init::Commands::Export { output } => {
-    //         appstate.appkvdb.export_all(output).await?;
-    //     }
-    //     init::Commands::Import { input } => {
-    //         appstate.appkvdb.import_all(input).await?;
-    //     }
-    // }
 
     Ok(())
 }
