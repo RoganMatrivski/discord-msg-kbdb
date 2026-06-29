@@ -64,17 +64,18 @@ async fn embed(messages: Vec<(u64, String)>) -> ApalisResult<()> {
     // Perform the entire batch processing in a single spawn_blocking call
     let results = tokio::task::spawn_blocking(move || {
         tracing::trace!("Running batch embedding synchronously");
-        let mut results = Vec::with_capacity(messages.len());
         let mut embedder = embedder.blocking_lock();
-        for (msg_id, msg_ctx) in messages {
-            let msg_vec = embedder.embed(msg_ctx)?;
-            results.push((msg_id, msg_vec));
-        }
+
+        let (ids, ctxs): (Vec<_>, Vec<_>) = messages.into_iter().unzip();
+        let msg_vecs = embedder.embed_vec(ctxs)?;
+
+        let results = ids.into_iter().zip(msg_vecs).collect::<Vec<_>>();
+
         Ok::<_, eyre::Report>(results)
     })
     .await??; // Flatten the Result<Result<...>>
 
-    let mut db = db().await?;
+    let db = db().await?;
     for (msg_id, msg_vec) in results {
         // tracing::trace!(msg_id, msg_vec_len = msg_vec.len());
         db.vectors().set(msg_id, msg_vec).await?;
