@@ -62,7 +62,8 @@ async fn main() -> Result<(), Report> {
 
     match args.command {
         init::Commands::Fetch { channel_ids } => {
-            tasks::run(channel_ids).await?;
+            // tasks::run(channel_ids).await?;
+            commands::fetch::run(channel_ids).await?;
         }
         init::Commands::Search { query } => {
             commands::search::run(query).await?;
