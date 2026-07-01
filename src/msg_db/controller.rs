@@ -311,6 +311,10 @@ impl MsgDb {
         Ok(result)
     }
 
+    pub async fn get_unembedded(&self, limit: u64) -> eyre::Result<Vec<::discord::Message>> {
+        super::msg_fns::get_unembedded(&self.conn, limit).await
+    }
+
     pub fn channel<'db>(&'db self, channel_id: u64) -> ChannelMsgDb<'db> {
         ChannelMsgDb {
             conn: &self.conn,

@@ -13,7 +13,6 @@ mod embedder;
 mod init;
 mod msg_db;
 mod statics;
-mod tasks;
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -64,6 +63,9 @@ async fn main() -> Result<(), Report> {
         init::Commands::Fetch { channel_ids } => {
             // tasks::run(channel_ids).await?;
             commands::fetch::run(channel_ids).await?;
+        }
+        init::Commands::Embed {} => {
+            commands::embed::run().await?;
         }
         init::Commands::Search { query } => {
             commands::search::run(query).await?;

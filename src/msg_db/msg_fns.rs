@@ -581,3 +581,28 @@ pub async fn get_msg_chain(conn: &Connection, msg_id: i64) -> eyre::Result<Vec<R
 
     Ok(chain)
 }
+
+pub async fn get_unembedded(
+    conn: &Connection,
+    limit: u64,
+) -> eyre::Result<Vec<::discord::Message>> {
+    let sql = "SELECT id FROM messages m
+    WHERE NOT EXISTS (
+      SELECT 1 FROM message_embeddings me WHERE me.message_id = m.id
+    )
+    ORDER BY m.id
+    LIMIT ?1;";
+
+    let mut rows = conn.query(sql, [limit]).await?;
+    let mut msgs = vec![];
+
+    while let Some(row) = rows.next().await? {
+        let msg_id = row.get::<u64>(0)?;
+        let msg = load_message(conn, msg_id).await?;
+        if let Some(msg) = msg {
+            msgs.push(msg);
+        }
+    }
+
+    Ok(msgs)
+}
