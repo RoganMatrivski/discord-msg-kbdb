@@ -486,3 +486,98 @@ async fn load_user(conn: &Connection, user_id: u64) -> eyre::Result<Option<model
         None => Ok(None),
     }
 }
+
+use turso::{Builder, Row};
+
+/// Direct 1:1 mapping of the `messages` table — no joins to attachments,
+/// reactions, mentions, or stickers. Sufficient for reply-chain/context
+/// building, which never needs those.
+#[derive(Debug, Clone)]
+pub struct RawMessage {
+    pub id: i64,
+    pub channel_id: i64,
+    pub guild_id: Option<i64>,
+    pub author_id: i64,
+    pub content: String,
+    pub timestamp_ms: i64,
+    pub edited_timestamp_ms: Option<i64>,
+    pub tts: bool,
+    pub mention_everyone: bool,
+    pub pinned: bool,
+    pub webhook_id: Option<i64>,
+    pub kind: i64,
+    pub kind_raw: Option<i64>,
+    pub application_id: Option<i64>,
+    pub flags: Option<i64>,
+    pub referenced_message_id: Option<i64>,
+    pub mention_role_ids: String,
+    pub embeds_json: Option<String>,
+    pub components_json: Option<String>,
+    pub poll_json: Option<String>,
+    pub nonce_json: Option<String>,
+}
+
+impl TryFrom<&Row> for RawMessage {
+    type Error = turso::Error;
+
+    fn try_from(row: &Row) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.get(0)?,
+            channel_id: row.get(1)?,
+            guild_id: row.get(2)?,
+            author_id: row.get(3)?,
+            content: row.get(4)?,
+            timestamp_ms: row.get(5)?,
+            edited_timestamp_ms: row.get(6)?,
+            tts: row.get::<i64>(7)? != 0,
+            mention_everyone: row.get::<i64>(8)? != 0,
+            pinned: row.get::<i64>(9)? != 0,
+            webhook_id: row.get(10)?,
+            kind: row.get(11)?,
+            kind_raw: row.get(12)?,
+            application_id: row.get(13)?,
+            flags: row.get(14)?,
+            referenced_message_id: row.get(15)?,
+            mention_role_ids: row.get(16)?,
+            embeds_json: row.get(17)?,
+            components_json: row.get(18)?,
+            poll_json: row.get(19)?,
+            nonce_json: row.get(20)?,
+        })
+    }
+}
+
+impl RawMessage {
+    pub fn to_context_string(&self) -> String {
+        format!("[{}] {}", self.author_id, self.content)
+    }
+    pub fn get_string(&self) -> String {
+        format!("{}", self.content)
+    }
+}
+
+const MSG_COLS: &str = "id, channel_id, guild_id, author_id, content, timestamp_ms, \
+    edited_timestamp_ms, tts, mention_everyone, pinned, webhook_id, kind, kind_raw, \
+    application_id, flags, referenced_message_id, mention_role_ids, embeds_json, \
+    components_json, poll_json, nonce_json";
+
+pub async fn get_msg_chain(conn: &Connection, msg_id: i64) -> eyre::Result<Vec<RawMessage>> {
+    let sql = format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1");
+
+    let mut chain = Vec::new();
+    let mut current_id = Some(msg_id);
+
+    while let Some(id) = current_id {
+        let mut rows = conn.query(&sql, [id]).await?;
+        match rows.next().await? {
+            Some(row) => {
+                let msg = RawMessage::try_from(&row)?;
+                current_id = msg.referenced_message_id;
+                chain.push(msg);
+            }
+            None => break,
+        }
+    }
+
+    Ok(chain)
+}
