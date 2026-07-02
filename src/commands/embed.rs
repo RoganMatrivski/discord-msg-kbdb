@@ -5,14 +5,8 @@ use tokio_util::sync::CancellationToken;
 
 pub async fn run(token: CancellationToken) -> Result<(), Report> {
     tracing::info!("Starting embed command");
-    tracing::trace!("Init DB");
-    let mut db = MsgDb::new().await.wrap_err("Failed to initialize DB")?;
-    let embed_opt = fastembed::InitOptions::new(fastembed::EmbeddingModel::NomicEmbedTextV15)
-        .with_cache_dir(crate::APP_DIRECTORIES.cache.join("text_embed").clone())
-        // .with_execution_providers(execution_providers_for(accel))
-        .with_show_download_progress(true);
-    let mut embed =
-        crate::embedder::Embedder::new(embed_opt).expect("Failed initializing embedder");
+    let mut db = crate::statics::db().await?;
+    let mut embed = crate::statics::embedder().await.lock().await;
     let model_name = embed.model_name.clone();
 
     let mut batch_count = 0;

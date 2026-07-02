@@ -20,9 +20,9 @@ where
 
 pub async fn run_id(ch_id: u64, token: CancellationToken) -> eyre::Result<()> {
     tracing::trace!("Init DB");
-    let mut db = MsgDb::new().await.wrap_err("Failed to initialize DB")?;
+    let mut db = crate::statics::db().await?;
     tracing::trace!("Init discord client");
-    let client = crate::discord::get_client(std::env::var("DISCORD_TOKEN")?)?;
+    let client = crate::statics::discord_client().await?;
 
     let oldest_id = db
         .get_oldest(ch_id)
