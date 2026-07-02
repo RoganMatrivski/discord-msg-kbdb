@@ -2,19 +2,23 @@ use crate::{discord::ReqwestHttpClient, msg_db::controller::MsgDb};
 use color_eyre::Report;
 use discord::DiscordClient;
 use eyre::Context;
+use tokio_util::sync::CancellationToken;
 
-pub async fn run<I>(channel_ids: I) -> Result<(), Report>
+pub async fn run<I>(channel_ids: I, token: CancellationToken) -> Result<(), Report>
 where
     I: IntoIterator<Item = u64> + Send + 'static,
     <I as IntoIterator>::IntoIter: Send + 'static,
 {
     for id in channel_ids {
-        run_id(id).await?;
+        if token.is_cancelled() {
+            break;
+        }
+        run_id(id, token.clone()).await?;
     }
     Ok(())
 }
 
-pub async fn run_id(ch_id: u64) -> eyre::Result<()> {
+pub async fn run_id(ch_id: u64, token: CancellationToken) -> eyre::Result<()> {
     tracing::trace!("Init DB");
     let mut db = MsgDb::new().await.wrap_err("Failed to initialize DB")?;
     tracing::trace!("Init discord client");
@@ -41,10 +45,18 @@ pub async fn run_id(ch_id: u64) -> eyre::Result<()> {
         })?
         .map(|x| x.id);
 
-    fill(&client, &mut db, ch_id, oldest_id, Direction::Before).await?;
+    fill(
+        &client,
+        &mut db,
+        ch_id,
+        oldest_id,
+        Direction::Before,
+        token.clone(),
+    )
+    .await?;
 
     if let Some(newest_id) = newest_id {
-        fill(&client, &mut db, ch_id, newest_id, Direction::After).await?;
+        fill(&client, &mut db, ch_id, newest_id, Direction::After, token).await?;
     }
 
     Ok(())
@@ -61,8 +73,12 @@ async fn fill(
     ch_id: u64,
     mut cursor: ::discord::Snowflake,
     dir: Direction,
+    token: CancellationToken,
 ) -> eyre::Result<()> {
     loop {
+        if token.is_cancelled() {
+            return Ok(());
+        }
         match dir {
             Direction::Before => {
                 tracing::trace!(channel_id = %ch_id, before_id = %cursor, "Fetching batch")

@@ -1,8 +1,9 @@
 use crate::msg_db::controller::MsgDb;
 use color_eyre::Report;
 use eyre::Context;
+use tokio_util::sync::CancellationToken;
 
-pub async fn run() -> Result<(), Report> {
+pub async fn run(token: CancellationToken) -> Result<(), Report> {
     tracing::info!("Starting embed command");
     tracing::trace!("Init DB");
     let mut db = MsgDb::new().await.wrap_err("Failed to initialize DB")?;
@@ -18,6 +19,9 @@ pub async fn run() -> Result<(), Report> {
     while let msgs = db.get_unembedded(32).await?
         && !msgs.is_empty()
     {
+        if token.is_cancelled() {
+            break;
+        }
         batch_count += 1;
         tracing::debug!(
             batch = batch_count,
