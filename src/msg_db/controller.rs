@@ -160,10 +160,6 @@ impl MsgDb {
         .await
         .wrap_err("Failed to open turso database")?;
 
-        if get_turso_auths().is_some() {
-            db.pull().await?;
-        }
-
         let conn = db
             .connect()
             .await
@@ -188,22 +184,14 @@ impl MsgDb {
     }
 
     pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
-        // tracing::trace!("Pulling for changes");
-        // self._db.pull().await?;
         tracing::trace!(msg_id = msg.id.0, "Saving message");
         super::msg_fns::save(&self.conn, msg).await?;
         tracing::trace!("Pushing changes");
-        if get_turso_auths().is_some() {
-            self._db.push().await?;
-        }
         tracing::trace!("Done!");
         Ok(())
     }
 
     pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        if get_turso_auths().is_some() {
-            self._db.pull().await?;
-        }
         super::msg_fns::load_message(&self.conn, msg_id).await
     }
 
@@ -335,10 +323,6 @@ impl MsgDb {
             conn: &self.conn,
             channel_id,
         }
-    }
-
-    pub async fn push(&self) -> eyre::Result<()> {
-        self._db.push().await.wrap_err("Failed to push sync")
     }
 
     pub fn vectors<'db>(&'db self, model_name: impl ToString) -> VectorStore<'db> {

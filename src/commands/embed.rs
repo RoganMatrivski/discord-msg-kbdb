@@ -44,9 +44,6 @@ pub async fn run() -> Result<(), Report> {
         }
 
         tx.commit().await?;
-        if crate::msg_db::controller::get_turso_auths().is_some() {
-            db.push().await?;
-        }
         tracing::debug!(batch = batch_count, "Committed batch");
     }
 

@@ -101,9 +101,6 @@ async fn fill(
             crate::msg_db::msg_fns::save(&mut tx, msg).await?;
         }
         tx.commit().await?;
-        if crate::msg_db::controller::get_turso_auths().is_some() {
-            db.push().await?;
-        }
 
         cursor = last_msg_id;
     }
