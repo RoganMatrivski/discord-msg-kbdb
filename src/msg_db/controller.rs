@@ -119,12 +119,24 @@ CREATE INDEX IF NOT EXISTS sticker_items_message_id ON sticker_items(message_id)
 
 CREATE TABLE IF NOT EXISTS message_embeddings (
     message_id INTEGER PRIMARY KEY NOT NULL,
+    model_name TEXT    NOT NULL,
     vector     BLOB    NOT NULL,
     FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 ";
 
 // ── MsgDb ─────────────────────────────────────────────────────────────────────
+
+pub fn get_turso_auths() -> Option<(String, String)> {
+    if let (Ok(url), Ok(token)) = (
+        std::env::var("TURSO_DATABASE_URL"),
+        std::env::var("TURSO_AUTH_TOKEN"),
+    ) {
+        Some((url, token))
+    } else {
+        None
+    }
+}
 
 #[allow(dead_code)]
 impl MsgDb {
@@ -137,10 +149,7 @@ impl MsgDb {
         let db_path = crate::APP_DIRECTORIES.data.join("app.db");
         tracing::debug!(?db_path, "Opening turso database");
 
-        let db = if let (Ok(url), Ok(token)) = (
-            std::env::var("TURSO_DATABASE_URL"),
-            std::env::var("TURSO_AUTH_TOKEN"),
-        ) {
+        let db = if let Some((url, token)) = get_turso_auths() {
             turso::sync::Builder::new_remote(db_path.to_string_lossy().as_ref())
                 .with_remote_url(url)
                 .with_auth_token(token)
@@ -151,7 +160,9 @@ impl MsgDb {
         .await
         .wrap_err("Failed to open turso database")?;
 
-        db.pull().await?;
+        if get_turso_auths().is_some() {
+            db.pull().await?;
+        }
 
         let conn = db
             .connect()
@@ -182,13 +193,17 @@ impl MsgDb {
         tracing::trace!(msg_id = msg.id.0, "Saving message");
         super::msg_fns::save(&self.conn, msg).await?;
         tracing::trace!("Pushing changes");
-        self._db.push().await?;
+        if get_turso_auths().is_some() {
+            self._db.push().await?;
+        }
         tracing::trace!("Done!");
         Ok(())
     }
 
     pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        self._db.pull().await?;
+        if get_turso_auths().is_some() {
+            self._db.pull().await?;
+        }
         super::msg_fns::load_message(&self.conn, msg_id).await
     }
 
@@ -326,8 +341,8 @@ impl MsgDb {
         self._db.push().await.wrap_err("Failed to push sync")
     }
 
-    pub fn vectors<'db>(&'db self) -> VectorStore<'db> {
-        VectorStore::new(&self.conn)
+    pub fn vectors<'db>(&'db self, model_name: impl ToString) -> VectorStore<'db> {
+        VectorStore::new(&self.conn, model_name)
     }
 }
 

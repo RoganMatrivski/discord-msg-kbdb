@@ -10,6 +10,7 @@ use turso::Connection;
 pub async fn save_message_embedding(
     conn: &Connection,
     message_id: u64,
+    model_name: &str,
     vector: Vec<f32>,
 ) -> eyre::Result<()> {
     let mut bytes = Vec::with_capacity(vector.len() * 4);
@@ -18,8 +19,8 @@ pub async fn save_message_embedding(
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO message_embeddings (message_id, vector) VALUES (?1, ?2)",
-        turso::params![message_id as i64, bytes],
+        "INSERT OR REPLACE INTO message_embeddings (message_id, model_name, vector) VALUES (?1, ?2, ?3)",
+        turso::params![message_id as i64, model_name, bytes],
     )
     .await
     .wrap_err("save_message_embedding")?;
@@ -32,7 +33,7 @@ pub async fn load_message_embedding(
 ) -> eyre::Result<Option<Vec<f32>>> {
     let mut rows = conn
         .query(
-            "SELECT embedding FROM message_embeddings WHERE message_id = ?1",
+            "SELECT vector FROM message_embeddings WHERE message_id = ?1",
             turso::params![message_id as i64],
         )
         .await?;

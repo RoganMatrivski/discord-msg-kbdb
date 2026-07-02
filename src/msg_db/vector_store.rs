@@ -1,14 +1,19 @@
 pub struct VectorStore<'a> {
     conn: &'a turso::Connection,
+    model_name: String,
 }
 
 impl<'a> VectorStore<'a> {
-    pub fn new(conn: &'a turso::Connection) -> Self {
-        Self { conn }
+    pub fn new(conn: &'a turso::Connection, model_name: impl ToString) -> Self {
+        Self {
+            conn,
+            model_name: model_name.to_string(),
+        }
     }
 
     pub async fn set(&self, message_id: u64, vector: Vec<f32>) -> eyre::Result<()> {
-        super::msg_fns::save_message_embedding(self.conn, message_id, vector).await
+        super::msg_fns::save_message_embedding(self.conn, message_id, &self.model_name, vector)
+            .await
     }
 
     pub async fn nearest_to(
@@ -25,10 +30,11 @@ impl<'a> VectorStore<'a> {
             .conn
             .query(
                 "SELECT message_id, vector_distance_cos(vector, ?1) as distance
-                 FROM message_embeddings
+                 FROM message_embeddings me
+                 WHERE me.model_name = ?3
                  ORDER BY distance
                  LIMIT ?2",
-                turso::params![bytes, limit as i64],
+                turso::params![bytes, limit as i64, self.model_name.clone()],
             )
             .await?;
 

@@ -12,6 +12,7 @@ pub async fn run() -> Result<(), Report> {
         .with_show_download_progress(true);
     let mut embed =
         crate::embedder::Embedder::new(embed_opt).expect("Failed initializing embedder");
+    let model_name = embed.model_name.clone();
 
     let mut batch_count = 0;
     while let msgs = db.get_unembedded(32).await?
@@ -35,7 +36,7 @@ pub async fn run() -> Result<(), Report> {
         tracing::debug!(batch = batch_count, "Successfully generated embeddings");
 
         let tx = db.conn.transaction().await?;
-        let vecstore = crate::msg_db::VectorStore::new(&tx);
+        let vecstore = crate::msg_db::VectorStore::new(&tx, &model_name);
 
         for (id, embed) in ids.into_iter().zip(embeds) {
             tracing::trace!(message_id = id, "Setting vector for message");
@@ -43,6 +44,9 @@ pub async fn run() -> Result<(), Report> {
         }
 
         tx.commit().await?;
+        if crate::msg_db::controller::get_turso_auths().is_some() {
+            db.push().await?;
+        }
         tracing::debug!(batch = batch_count, "Committed batch");
     }
 

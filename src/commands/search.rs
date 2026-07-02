@@ -2,7 +2,7 @@ use eyre::Context;
 
 pub async fn run(q: impl std::fmt::Display) -> eyre::Result<()> {
     tracing::trace!("Init DB");
-    let mut db = crate::msg_db::controller::MsgDb::new()
+    let db = crate::msg_db::controller::MsgDb::new()
         .await
         .wrap_err("Failed to initialize DB")?;
     let embed_opt = fastembed::InitOptions::new(fastembed::EmbeddingModel::NomicEmbedTextV15)
@@ -13,7 +13,10 @@ pub async fn run(q: impl std::fmt::Display) -> eyre::Result<()> {
         crate::embedder::Embedder::new(embed_opt).expect("Failed initializing embedder");
     let query = q.to_string();
     let vec_q = embedder.embed(query)?;
-    let nearest = db.vectors().nearest_to(vec_q, 5).await?;
+    let nearest = db
+        .vectors(&embedder.model_name)
+        .nearest_to(vec_q, 5)
+        .await?;
 
     for (doc, dst) in nearest {
         println!("DISTANCE: {dst} | {doc}\n\n");
