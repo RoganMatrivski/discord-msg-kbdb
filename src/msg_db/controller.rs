@@ -259,16 +259,16 @@ impl MsgDb {
         channel_id: u64,
         msg: &::discord::Message,
     ) -> eyre::Result<String> {
-        tracing::debug!(channel_id, message_id = msg.id.0, "Starting get_context");
+        tracing::trace!(channel_id, message_id = msg.id.0, "Starting get_context");
         let prev_msg = self.channel(channel_id).get_prev(msg.id.0).await?;
-        tracing::debug!(
+        tracing::trace!(
             channel_id,
             message_id = msg.id.0,
             previous_message_exists = prev_msg.is_some(),
             "Retrieved previous message"
         );
         let chain_msg = self.get_msg_chain(msg).await?;
-        tracing::debug!(
+        tracing::trace!(
             channel_id,
             message_id = msg.id.0,
             chain_length = chain_msg.len(),
@@ -279,18 +279,18 @@ impl MsgDb {
             && let Some(sm) = second_chain_msg
             && pm.id.0 == sm.id as u64
         {
-            tracing::debug!(
+            tracing::trace!(
                 channel_id,
                 message_id = msg.id.0,
                 "Using first message in chain"
             );
             &chain_msg[..1]
         } else {
-            tracing::debug!(channel_id, message_id = msg.id.0, "Using full chain");
+            tracing::trace!(channel_id, message_id = msg.id.0, "Using full chain");
             &chain_msg[..]
         };
         let prev_msgstr = prev_msg.map(|p| format!("[prev] {}", p.get_string()));
-        tracing::debug!(
+        tracing::trace!(
             channel_id,
             message_id = msg.id.0,
             previous_message_content = prev_msgstr.as_ref().map(|s| s.as_str()).unwrap_or("None"),
@@ -300,7 +300,7 @@ impl MsgDb {
             .iter()
             .enumerate()
             .map(|(i, x)| {
-                tracing::debug!(
+                tracing::trace!(
                     channel_id,
                     message_id = msg.id.0,
                     chain_index = i,
@@ -323,7 +323,7 @@ impl MsgDb {
                         }
                     })
                     .join("\n");
-                tracing::debug!(
+                tracing::trace!(
                     channel_id,
                     message_id = msg.id.0,
                     chain_index = i,
@@ -333,7 +333,7 @@ impl MsgDb {
             })
             .rev();
         let result = prev_msgstr.into_iter().chain(chain_msgstr).join("\n");
-        tracing::debug!(
+        tracing::trace!(
             channel_id,
             message_id = msg.id.0,
             result_length = result.len(),
