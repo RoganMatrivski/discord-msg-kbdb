@@ -171,22 +171,50 @@ impl MsgDb {
             .await
             .wrap_err("Failed to apply schema")?;
 
-        Ok(Self { conn, _db: db })
+        db.checkpoint().await?;
+
+        let s = Self { conn, _db: db };
+        s.sync_pull().await?;
+
+        Ok(s)
     }
 
-    // ── Public API ────────────────────────────────────────────────────────────
+    pub async fn sync_push(&self) -> eyre::Result<()> {
+        if get_turso_auths().is_none() {
+            tracing::info!("Skipping syncing since Turso creds not specified");
+            return Ok(());
+        }
 
-    pub async fn add_nopush(&self, msg: ::discord::Message) -> eyre::Result<()> {
-        tracing::trace!(msg_id = msg.id.0, "Saving message");
-        super::msg_fns::save(&self.conn, msg).await?;
-        tracing::trace!("Done!");
-        Ok(())
+        tracing::info!("Syncing to cloud");
+        self._db.push().await.wrap_err("Failed to push changes")?;
+        self._db
+            .checkpoint()
+            .await
+            .wrap_err("Failed to do checkpoint")
     }
+
+    pub async fn sync_pull(&self) -> eyre::Result<()> {
+        if get_turso_auths().is_none() {
+            tracing::info!("Skipping syncing since Turso creds not specified");
+            return Ok(());
+        }
+
+        tracing::info!("Syncing from cloud");
+        if !self._db.pull().await.wrap_err("Failed to pull changes")? {
+            tracing::info!("No changes were made from sync pull")
+        };
+
+        self._db
+            .checkpoint()
+            .await
+            .wrap_err("Failed to do checkpoint")
+    }
+
+    // ── Public API ────────────────────────────────────────────────────────────\
 
     pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
         tracing::trace!(msg_id = msg.id.0, "Saving message");
         super::msg_fns::save(&self.conn, msg).await?;
-        tracing::trace!("Pushing changes");
         tracing::trace!("Done!");
         Ok(())
     }

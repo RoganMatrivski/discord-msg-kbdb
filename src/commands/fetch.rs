@@ -59,6 +59,8 @@ pub async fn run_id(ch_id: u64, token: CancellationToken) -> eyre::Result<()> {
         fill(&client, &mut db, ch_id, newest_id, Direction::After, token).await?;
     }
 
+    db.sync_push().await?;
+
     Ok(())
 }
 
@@ -75,6 +77,8 @@ async fn fill(
     dir: Direction,
     token: CancellationToken,
 ) -> eyre::Result<()> {
+    let mut batch_amt = 0;
+
     loop {
         if token.is_cancelled() {
             return Ok(());
@@ -117,6 +121,13 @@ async fn fill(
             crate::msg_db::msg_fns::save(&mut tx, msg).await?;
         }
         tx.commit().await?;
+
+        if batch_amt > 512 {
+            db.sync_push().await?;
+            batch_amt = 0;
+        } else {
+            batch_amt += 1;
+        }
 
         cursor = last_msg_id;
     }

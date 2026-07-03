@@ -43,7 +43,13 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
 
         tx.commit().await?;
         tracing::debug!(batch = batch_count, "Committed batch");
+
+        if batch_count % 10 == 0 {
+            db.sync_push().await?;
+        }
     }
+
+    db.sync_push().await?;
 
     tracing::info!("Finished embed command");
     Ok(())
