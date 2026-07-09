@@ -11,6 +11,14 @@ impl<'a> VectorStore<'a> {
         }
     }
 
+    pub async fn get_unembedded(&self, limit: u64) -> eyre::Result<Vec<::discord::Message>> {
+        super::msg_fns::get_unembedded(&self.conn, &self.model_name, limit).await
+    }
+
+    pub async fn get_unembedded_total(&self) -> eyre::Result<u64> {
+        super::msg_fns::get_unembedded_total(&self.conn, &self.model_name).await
+    }
+
     pub async fn set(&self, message_id: u64, vector: Vec<f32>) -> eyre::Result<()> {
         super::msg_fns::save_message_embedding(self.conn, message_id, &self.model_name, vector)
             .await

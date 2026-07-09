@@ -123,6 +123,9 @@ CREATE TABLE IF NOT EXISTS message_embeddings (
     vector     BLOB    NOT NULL,
     FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_me_model_message
+ON message_embeddings(model_name, message_id);
 ";
 
 // ── MsgDb ─────────────────────────────────────────────────────────────────────
@@ -340,10 +343,6 @@ impl MsgDb {
             "Finished get_context"
         );
         Ok(result)
-    }
-
-    pub async fn get_unembedded(&self, limit: u64) -> eyre::Result<Vec<::discord::Message>> {
-        super::msg_fns::get_unembedded(&self.conn, limit).await
     }
 
     pub fn channel<'db>(&'db self, channel_id: u64) -> ChannelMsgDb<'db> {

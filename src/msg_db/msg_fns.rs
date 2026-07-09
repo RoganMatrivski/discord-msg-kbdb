@@ -585,16 +585,23 @@ pub async fn get_msg_chain(conn: &Connection, msg_id: i64) -> eyre::Result<Vec<R
 
 pub async fn get_unembedded(
     conn: &Connection,
+    model: impl AsRef<str>,
     limit: u64,
 ) -> eyre::Result<Vec<::discord::Message>> {
-    let sql = "SELECT id FROM messages m
-    WHERE NOT EXISTS (
-      SELECT 1 FROM message_embeddings me WHERE me.message_id = m.id
-    )
-    ORDER BY m.id
-    LIMIT ?1;";
+    let sql = "
+        SELECT m.id
+        FROM messages m
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM message_embeddings me
+          WHERE me.message_id = m.id
+            AND me.model_name = ?1
+        ) LIMIT ?2;
+    ";
 
-    let mut rows = conn.query(sql, [limit]).await?;
+    let mut rows = conn
+        .query(sql, [model.as_ref(), &limit.to_string()])
+        .await?;
     let mut msgs = vec![];
 
     while let Some(row) = rows.next().await? {
@@ -606,4 +613,26 @@ pub async fn get_unembedded(
     }
 
     Ok(msgs)
+}
+
+pub async fn get_unembedded_total(conn: &Connection, model: impl AsRef<str>) -> eyre::Result<u64> {
+    let sql = "
+        SELECT COUNT(*)
+        FROM messages m
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM message_embeddings me
+          WHERE me.message_id = m.id
+            AND me.model_name = ?
+        );
+    ";
+
+    let mut rows = conn.query(sql, [model.as_ref()]).await?;
+    let count = if let Some(row) = rows.next().await? {
+        row.get::<u64>(0)?
+    } else {
+        0
+    };
+
+    Ok(count)
 }

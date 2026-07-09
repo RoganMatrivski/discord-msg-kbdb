@@ -9,8 +9,23 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
     let mut embed = crate::statics::embedder().await.lock().await;
     let model_name = embed.model_name.clone();
 
+    let batch_size = 32;
+    let unembedded_total =
+        crate::msg_db::msg_fns::get_unembedded_total(&db.conn, &model_name).await?;
+
+    let pb = crate::MPB.add(indicatif::ProgressBar::new(unembedded_total as u64));
+    pb.set_style(
+        indicatif::ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+            )
+            .unwrap()
+            .progress_chars("#>-"),
+    );
+
     let mut batch_count = 0;
-    while let msgs = db.get_unembedded(32).await?
+    while let msgs =
+        crate::msg_db::msg_fns::get_unembedded(&db.conn, &model_name, batch_size).await?
         && !msgs.is_empty()
     {
         if token.is_cancelled() {
@@ -44,7 +59,9 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
         tx.commit().await?;
         tracing::debug!(batch = batch_count, "Committed batch");
 
-        if batch_count % 10 == 0 {
+        pb.inc(batch_size);
+
+        if batch_count % 500 == 0 {
             db.sync_push().await?;
         }
     }
