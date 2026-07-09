@@ -2,49 +2,181 @@ use super::model;
 use super::to_discord::IntoDiscordMessage;
 use ::discord;
 use eyre::Context;
-use turso::Connection;
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 // ── Embedding ────────────────────────────────────────────────────────────────
+//
+// Each embedding model gets its own table (`message_embeddings_<slug>`),
+// since pgvector needs a *fixed* dimension on a column to build an
+// ivfflat/hnsw index, and different models produce different-length vectors.
+// `embedding_models` remembers the mapping from model_name -> table/dim so
+// callers don't have to keep re-deriving it, and so a dimension mismatch
+// against a model name you've already used gets caught immediately instead
+// of surfacing as a confusing pgvector error later.
 
-#[tracing::instrument(skip(conn, vector))]
-pub async fn save_message_embedding(
-    conn: &Connection,
-    message_id: u64,
+/// Table/index names built from a model name must be validated, not just
+/// interpolated — sqlx can bind values but not identifiers, so this is the
+/// only thing standing between a weird `model_name` and a SQL injection.
+fn sanitize_model_name(model_name: &str) -> eyre::Result<String> {
+    let slug: String = model_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let starts_with_letter = slug.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    if slug.is_empty() || !starts_with_letter {
+        return Err(eyre::eyre!(
+            "model name '{model_name}' can't be turned into a safe table suffix — \
+             sanitized form ('{slug}') must start with a letter"
+        ));
+    }
+    // Postgres identifiers cap at 63 bytes; leave room for the
+    // "message_embeddings_" prefix (20 chars) and "_hnsw_idx" suffix (9 chars).
+    if slug.len() > 30 {
+        return Err(eyre::eyre!(
+            "model name '{model_name}' is too long once sanitized (max 30 chars)"
+        ));
+    }
+    Ok(slug)
+}
+
+/// Ensures a per-model embedding table (and its vector index) exists, and
+/// registers/verifies the (model_name, table_name, dim) mapping. Returns the
+/// table name to use for subsequent embedding queries against this model.
+///
+/// Call this once per model when you construct a `VectorStore` — it's cheap
+/// after the first call (single SELECT against `embedding_models`), but not
+/// so cheap you want it in a hot loop.
+pub async fn ensure_embedding_table(
+    pool: &PgPool,
     model_name: &str,
-    vector: Vec<f32>,
-) -> eyre::Result<()> {
-    let mut bytes = Vec::with_capacity(vector.len() * 4);
-    for f in vector {
-        bytes.extend_from_slice(&f.to_le_bytes());
+    dim: i32,
+) -> eyre::Result<String> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS embedding_models (
+            model_name TEXT PRIMARY KEY,
+            table_name TEXT NOT NULL UNIQUE,
+            dim        INTEGER NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await
+    .wrap_err("create embedding_models registry")?;
+
+    if let Some(row) =
+        sqlx::query("SELECT table_name, dim FROM embedding_models WHERE model_name = $1")
+            .bind(model_name)
+            .fetch_optional(pool)
+            .await?
+    {
+        let existing_table: String = row.try_get("table_name")?;
+        let existing_dim: i32 = row.try_get("dim")?;
+        if existing_dim != dim {
+            return Err(eyre::eyre!(
+                "model '{model_name}' is already registered with dim {existing_dim}, \
+                 but this call asked for dim {dim} — embeddings for the same model \
+                 name can't change dimension"
+            ));
+        }
+        return Ok(existing_table);
     }
 
-    conn.execute(
-        "INSERT OR REPLACE INTO message_embeddings (message_id, model_name, vector) VALUES (?1, ?2, ?3)",
-        turso::params![message_id as i64, model_name, bytes],
+    let slug = sanitize_model_name(model_name)?;
+    let table = format!("message_embeddings_{slug}");
+
+    let mut tx = pool
+        .begin()
+        .await
+        .wrap_err("begin ensure_embedding_table tx")?;
+
+    sqlx::query(
+        "INSERT INTO embedding_models (model_name, table_name, dim)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (model_name) DO NOTHING",
     )
+    .bind(model_name)
+    .bind(&table)
+    .bind(dim)
+    .execute(&mut *tx)
     .await
-    .wrap_err("save_message_embedding")?;
+    .wrap_err("register embedding model")?;
+
+    // Identifiers can't be bound as params — `table` is safe to interpolate
+    // here because it was built entirely from `sanitize_model_name`.
+    // TODO: Replace this with prepared statements
+    let create_sql = sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            message_id BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            vector     VECTOR({dim}) NOT NULL
+        )"
+    ));
+    sqlx::query(create_sql)
+        .execute(&mut *tx)
+        .await
+        .wrap_err("create embedding table")?;
+
+    // TODO: Replace this with prepared statements
+    let index_sql = sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX IF NOT EXISTS {table}_hnsw_idx ON {table} \
+         USING hnsw (vector vector_cosine_ops)"
+    ));
+    sqlx::query(index_sql)
+        .execute(&mut *tx)
+        .await
+        .wrap_err("create embedding index")?;
+
+    tx.commit()
+        .await
+        .wrap_err("commit ensure_embedding_table tx")?;
+
+    Ok(table)
+}
+
+#[tracing::instrument(skip(pool, vector))]
+pub async fn save_message_embedding(
+    pool: &PgPool,
+    message_id: u64,
+    table: &str,
+    vector: Vec<f32>,
+) -> eyre::Result<()> {
+    let v = pgvector::Vector::from(vector);
+
+    // TODO: Replace this with prepared statements
+    let sql = sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} (message_id, vector)
+         VALUES ($1, $2)
+         ON CONFLICT (message_id) DO UPDATE SET vector = EXCLUDED.vector"
+    ));
+    sqlx::query(sql)
+        .bind(message_id as i64)
+        .bind(v)
+        .execute(pool)
+        .await
+        .wrap_err("save_message_embedding")?;
     Ok(())
 }
 
 pub async fn load_message_embedding(
-    conn: &Connection,
+    pool: &PgPool,
     message_id: u64,
+    table: &str,
 ) -> eyre::Result<Option<Vec<f32>>> {
-    let mut rows = conn
-        .query(
-            "SELECT vector FROM message_embeddings WHERE message_id = ?1",
-            turso::params![message_id as i64],
-        )
+    // TODO: Replace this with prepared statements
+    let sql = sqlx::AssertSqlSafe(format!("SELECT vector FROM {table} WHERE message_id = $1"));
+    let row = sqlx::query(sql)
+        .bind(message_id as i64)
+        .fetch_optional(pool)
         .await?;
 
-    if let Some(row) = rows.next().await? {
-        let bytes: Vec<u8> = row.get(0)?;
-        let vector: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        Ok(Some(vector))
+    if let Some(row) = row {
+        let v: pgvector::Vector = row.try_get("vector")?;
+        Ok(Some(v.into()))
     } else {
         Ok(None)
     }
@@ -52,7 +184,7 @@ pub async fn load_message_embedding(
 
 // ── Save ──────────────────────────────────────────────────────────────────────
 
-pub async fn save(conn: &Connection, msg: discord::Message) -> eyre::Result<()> {
+pub async fn save(pool: &PgPool, msg: discord::Message) -> eyre::Result<()> {
     let message_id = msg.id.0;
 
     // Extract child data before consuming msg
@@ -85,18 +217,20 @@ pub async fn save(conn: &Connection, msg: discord::Message) -> eyre::Result<()> 
 
     let db_msg = model::Message::from(msg);
 
+    let mut tx: Transaction<'_, Postgres> = pool.begin().await.wrap_err("begin transaction")?;
+
     // 1. Upsert author + mentioned users (FK must exist before message row)
-    upsert_user(conn, &author).await?;
+    upsert_user(&mut tx, &author).await?;
     for u in &mention_users {
-        upsert_user(conn, u).await?;
+        upsert_user(&mut tx, u).await?;
     }
 
-    // 2. Insert message (INSERT OR IGNORE — idempotent)
+    // 2. Insert message (idempotent)
     let role_ids_json =
         serde_json::to_string(&db_msg.mention_role_ids).unwrap_or_else(|_| "[]".to_string());
 
-    conn.execute(
-        "INSERT OR IGNORE INTO messages (
+    sqlx::query(
+        "INSERT INTO messages (
             id, channel_id, guild_id, author_id, content,
             timestamp_ms, edited_timestamp_ms,
             tts, mention_everyone, pinned,
@@ -104,132 +238,152 @@ pub async fn save(conn: &Connection, msg: discord::Message) -> eyre::Result<()> 
             referenced_message_id, mention_role_ids,
             embeds_json, components_json, poll_json, nonce_json
         ) VALUES (
-            ?1,  ?2,  ?3,  ?4,  ?5,
-            ?6,  ?7,
-            ?8,  ?9,  ?10,
-            ?11, ?12, ?13, ?14, ?15,
-            ?16, ?17,
-            ?18, ?19, ?20, ?21
-        )",
-        turso::params![
-            db_msg.id as i64,
-            db_msg.channel_id as i64,
-            db_msg.guild_id.map(|v| v as i64),
-            db_msg.author_id as i64,
-            db_msg.content.as_str(),
-            db_msg.timestamp_ms,
-            db_msg.edited_timestamp_ms,
-            db_msg.tts as i64,
-            db_msg.mention_everyone as i64,
-            db_msg.pinned as i64,
-            db_msg.webhook_id.map(|v| v as i64),
-            db_msg.kind.to_discriminant(),
-            db_msg.kind_raw.map(|v| v as i64),
-            db_msg.application_id.map(|v| v as i64),
-            db_msg.flags.map(|v| v as i64),
-            db_msg.referenced_message_id.map(|v| v as i64),
-            role_ids_json.as_str(),
-            db_msg.embeds_json.as_deref(),
-            db_msg.components_json.as_deref(),
-            db_msg.poll_json.as_deref(),
-            db_msg.nonce_json.as_deref(),
-        ],
+            $1,  $2,  $3,  $4,  $5,
+            $6,  $7,
+            $8,  $9,  $10,
+            $11, $12, $13, $14, $15,
+            $16, $17,
+            $18, $19, $20, $21
+        )
+        ON CONFLICT (id) DO NOTHING",
     )
+    .bind(db_msg.id as i64)
+    .bind(db_msg.channel_id as i64)
+    .bind(db_msg.guild_id.map(|v| v as i64))
+    .bind(db_msg.author_id as i64)
+    .bind(db_msg.content.as_str())
+    .bind(db_msg.timestamp_ms)
+    .bind(db_msg.edited_timestamp_ms)
+    .bind(db_msg.tts)
+    .bind(db_msg.mention_everyone)
+    .bind(db_msg.pinned)
+    .bind(db_msg.webhook_id.map(|v| v as i64))
+    .bind(db_msg.kind.to_discriminant())
+    .bind(db_msg.kind_raw.map(|v| v as i64))
+    .bind(db_msg.application_id.map(|v| v as i64))
+    .bind(db_msg.flags.map(|v| v as i64))
+    .bind(db_msg.referenced_message_id.map(|v| v as i64))
+    .bind(role_ids_json.as_str())
+    .bind(db_msg.embeds_json.as_deref())
+    .bind(db_msg.components_json.as_deref())
+    .bind(db_msg.poll_json.as_deref())
+    .bind(db_msg.nonce_json.as_deref())
+    .execute(&mut *tx)
     .await
     .wrap_err("insert message")?;
 
     // 3. Attachments
     for a in &attachments {
-        conn.execute(
-            "INSERT OR IGNORE INTO attachments (
+        sqlx::query(
+            "INSERT INTO attachments (
                 id, message_id, filename, description, content_type,
                 size, url, proxy_url, height, width,
                 ephemeral, duration_secs, waveform, flags
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            turso::params![
-                a.id as i64,
-                a.message_id as i64,
-                a.filename.as_str(),
-                a.description.as_deref(),
-                a.content_type.as_deref(),
-                a.size as i64,
-                a.url.as_str(),
-                a.proxy_url.as_str(),
-                a.height.map(|v| v as i64),
-                a.width.map(|v| v as i64),
-                a.ephemeral.map(|v| v as i64),
-                a.duration_secs.map(|v| v as f64),
-                a.waveform.as_deref(),
-                a.flags.map(|v| v as i64),
-            ],
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+            ON CONFLICT (id) DO NOTHING",
         )
+        .bind(a.id as i64)
+        .bind(a.message_id as i64)
+        .bind(a.filename.as_str())
+        .bind(a.description.as_deref())
+        .bind(a.content_type.as_deref())
+        .bind(a.size as i64)
+        .bind(a.url.as_str())
+        .bind(a.proxy_url.as_str())
+        .bind(a.height.map(|v| v as i32))
+        .bind(a.width.map(|v| v as i32))
+        .bind(a.ephemeral)
+        .bind(a.duration_secs)
+        .bind(a.waveform.as_deref())
+        .bind(a.flags.map(|v| v as i64))
+        .execute(&mut *tx)
         .await
         .wrap_err("insert attachment")?;
     }
 
-    // 4. Reactions
+    // 4. Reactions — deleted and reinserted wholesale on every save, since
+    //    these are mutable facets of a message (counts change as people
+    //    react/unreact) rather than append-only history. Re-saving the same
+    //    message id twice must not double reaction counts or duplicate
+    //    mentions, so this replaces the old row set instead of accumulating
+    //    on top of it.
+    sqlx::query("DELETE FROM reactions WHERE message_id = $1")
+        .bind(message_id as i64)
+        .execute(&mut *tx)
+        .await
+        .wrap_err("clear old reactions")?;
+
     for r in &reactions {
-        conn.execute(
+        sqlx::query(
             "INSERT INTO reactions (message_id, count, me, emoji_id, emoji_name, emoji_animated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            turso::params![
-                r.message_id as i64,
-                r.count as i64,
-                r.me as i64,
-                r.emoji.id.map(|v| v as i64),
-                r.emoji.name.as_deref(),
-                r.emoji.animated.map(|v| v as i64),
-            ],
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
+        .bind(r.message_id as i64)
+        .bind(r.count as i32)
+        .bind(r.me)
+        .bind(r.emoji.id.map(|v| v as i64))
+        .bind(r.emoji.name.as_deref())
+        .bind(r.emoji.animated)
+        .execute(&mut *tx)
         .await
         .wrap_err("insert reaction")?;
     }
 
-    // 5. Mention join rows
-    for user_id in &mention_user_ids {
-        conn.execute(
-            "INSERT OR IGNORE INTO message_mentions (message_id, user_id) VALUES (?1, ?2)",
-            turso::params![message_id as i64, *user_id as i64],
-        )
+    // 5. Mention join rows — same story as reactions: replace, don't
+    //    accumulate, so a message re-saved after an edit reflects its
+    //    current mention list rather than the union of every save.
+    sqlx::query("DELETE FROM message_mentions WHERE message_id = $1")
+        .bind(message_id as i64)
+        .execute(&mut *tx)
         .await
-        .wrap_err("insert mention")?;
+        .wrap_err("clear old mentions")?;
+
+    for user_id in &mention_user_ids {
+        sqlx::query("INSERT INTO message_mentions (message_id, user_id) VALUES ($1, $2)")
+            .bind(message_id as i64)
+            .bind(*user_id as i64)
+            .execute(&mut *tx)
+            .await
+            .wrap_err("insert mention")?;
     }
 
     // 6. Sticker items
     for s in &sticker_items {
-        conn.execute(
-            "INSERT OR IGNORE INTO sticker_items (id, message_id, name, format_type)
-             VALUES (?1, ?2, ?3, ?4)",
-            turso::params![
-                s.id as i64,
-                s.message_id as i64,
-                s.name.as_str(),
-                s.format_type as i64,
-            ],
+        sqlx::query(
+            "INSERT INTO sticker_items (id, message_id, name, format_type)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO NOTHING",
         )
+        .bind(s.id as i64)
+        .bind(s.message_id as i64)
+        .bind(s.name.as_str())
+        .bind(s.format_type as i32)
+        .execute(&mut *tx)
         .await
         .wrap_err("insert sticker_item")?;
     }
 
+    tx.commit().await.wrap_err("commit transaction")?;
+
     Ok(())
 }
 
-async fn upsert_user(conn: &Connection, u: &model::User) -> eyre::Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO users
+async fn upsert_user(tx: &mut Transaction<'_, Postgres>, u: &model::User) -> eyre::Result<()> {
+    sqlx::query(
+        "INSERT INTO users
          (id, username, discriminator, global_name, avatar, bot, system, public_flags)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        turso::params![
-            u.id as i64,
-            u.username.as_str(),
-            u.discriminator.as_deref(),
-            u.global_name.as_deref(),
-            u.avatar.as_deref(),
-            u.bot as i64,
-            u.system as i64,
-            u.public_flags.map(|v| v as i64),
-        ],
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING",
     )
+    .bind(u.id as i64)
+    .bind(u.username.as_str())
+    .bind(u.discriminator.as_deref())
+    .bind(u.global_name.as_deref())
+    .bind(u.avatar.as_deref())
+    .bind(u.bot)
+    .bind(u.system)
+    .bind(u.public_flags.map(|v| v as i64))
+    .execute(&mut **tx)
     .await
     .wrap_err("upsert user")?;
     Ok(())
@@ -238,106 +392,98 @@ async fn upsert_user(conn: &Connection, u: &model::User) -> eyre::Result<()> {
 // ── Load ──────────────────────────────────────────────────────────────────────
 
 pub async fn load_message(
-    conn: &Connection,
+    pool: &PgPool,
     message_id: u64,
 ) -> eyre::Result<Option<discord::Message>> {
     // 1. Message row
     let msg = {
-        let mut rows = conn
-            .query(
-                "SELECT id, channel_id, guild_id, author_id, content,
-                        timestamp_ms, edited_timestamp_ms,
-                        tts, mention_everyone, pinned,
-                        webhook_id, kind, kind_raw, application_id, flags,
-                        referenced_message_id, mention_role_ids,
-                        embeds_json, components_json, poll_json, nonce_json
-                 FROM messages WHERE id = ?1 LIMIT 1",
-                turso::params![message_id as i64],
-            )
-            .await?;
-        match rows.next().await? {
+        let row = sqlx::query(
+            "SELECT id, channel_id, guild_id, author_id, content,
+                    timestamp_ms, edited_timestamp_ms,
+                    tts, mention_everyone, pinned,
+                    webhook_id, kind, kind_raw, application_id, flags,
+                    referenced_message_id, mention_role_ids,
+                    embeds_json, components_json, poll_json, nonce_json
+             FROM messages WHERE id = $1 LIMIT 1",
+        )
+        .bind(message_id as i64)
+        .fetch_optional(pool)
+        .await?;
+        match row {
             Some(row) => row_to_message(&row)?,
             None => return Ok(None),
         }
     };
 
     // 2. Author
-    let author = load_user(conn, msg.author_id)
+    let author = load_user(pool, msg.author_id)
         .await?
         .ok_or_else(|| eyre::eyre!("author {} not found for message {}", msg.author_id, msg.id))?;
 
     // 3. Attachments
     let attachments = {
-        let mut rows = conn
-            .query(
-                "SELECT id, message_id, filename, description, content_type,
-                        size, url, proxy_url, height, width,
-                        ephemeral, duration_secs, waveform, flags
-                 FROM attachments WHERE message_id = ?1",
-                turso::params![message_id as i64],
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(row_to_attachment(&row)?);
-        }
-        out
+        let rows = sqlx::query(
+            "SELECT id, message_id, filename, description, content_type,
+                    size, url, proxy_url, height, width,
+                    ephemeral, duration_secs, waveform, flags
+             FROM attachments WHERE message_id = $1",
+        )
+        .bind(message_id as i64)
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(row_to_attachment)
+            .collect::<eyre::Result<Vec<_>>>()?
     };
 
     // 4. Reactions
     let reactions = {
-        let mut rows = conn
-            .query(
-                "SELECT id, message_id, count, me, emoji_id, emoji_name, emoji_animated
-                 FROM reactions WHERE message_id = ?1",
-                turso::params![message_id as i64],
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(row_to_reaction(&row)?);
-        }
-        out
+        let rows = sqlx::query(
+            "SELECT id, message_id, count, me, emoji_id, emoji_name, emoji_animated
+             FROM reactions WHERE message_id = $1",
+        )
+        .bind(message_id as i64)
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(row_to_reaction)
+            .collect::<eyre::Result<Vec<_>>>()?
     };
 
     // 5. Mentioned users (via join table)
     let mention_users = {
-        let mut rows = conn
-            .query(
-                "SELECT u.id, u.username, u.discriminator, u.global_name, u.avatar,
-                        u.bot, u.system, u.public_flags
-                 FROM users u
-                 JOIN message_mentions mm ON mm.user_id = u.id
-                 WHERE mm.message_id = ?1",
-                turso::params![message_id as i64],
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(row_to_user(&row)?);
-        }
-        out
+        let rows = sqlx::query(
+            "SELECT u.id, u.username, u.discriminator, u.global_name, u.avatar,
+                    u.bot, u.system, u.public_flags
+             FROM users u
+             JOIN message_mentions mm ON mm.user_id = u.id
+             WHERE mm.message_id = $1",
+        )
+        .bind(message_id as i64)
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(row_to_user)
+            .collect::<eyre::Result<Vec<_>>>()?
     };
 
     // 6. Sticker items
     let sticker_items = {
-        let mut rows = conn
-            .query(
-                "SELECT id, message_id, name, format_type
-                 FROM sticker_items WHERE message_id = ?1",
-                turso::params![message_id as i64],
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(row_to_sticker(&row)?);
-        }
-        out
+        let rows = sqlx::query(
+            "SELECT id, message_id, name, format_type
+             FROM sticker_items WHERE message_id = $1",
+        )
+        .bind(message_id as i64)
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(row_to_sticker)
+            .collect::<eyre::Result<Vec<_>>>()?
     };
 
     // 7. Referenced message (recursive, boxed to avoid infinite size)
     let referenced_message = if let Some(ref_id) = msg.referenced_message_id {
-        Box::pin(load_message(conn, ref_id)).await?.map(Box::new)
+        Box::pin(load_message(pool, ref_id)).await?.map(Box::new)
     } else {
         None
     };
@@ -356,25 +502,25 @@ pub async fn load_message(
 }
 
 pub async fn load_messages_in_channel(
-    conn: &Connection,
+    pool: &PgPool,
     channel_id: u64,
     limit: usize,
 ) -> eyre::Result<Vec<discord::Message>> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2",
-            turso::params![channel_id as i64, limit as i64],
-        )
-        .await?;
+    let rows =
+        sqlx::query("SELECT id FROM messages WHERE channel_id = $1 ORDER BY id DESC LIMIT $2")
+            .bind(channel_id as i64)
+            .bind(limit as i64)
+            .fetch_all(pool)
+            .await?;
 
-    let mut ids = Vec::new();
-    while let Some(row) = rows.next().await? {
-        ids.push(row.get::<i64>(0)? as u64);
-    }
+    let ids: Vec<u64> = rows
+        .iter()
+        .map(|row| row.try_get::<i64, _>(0).map(|v| v as u64))
+        .collect::<Result<_, _>>()?;
 
     let mut result = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(msg) = load_message(conn, id).await? {
+        if let Some(msg) = load_message(pool, id).await? {
             result.push(msg);
         }
     }
@@ -383,117 +529,122 @@ pub async fn load_messages_in_channel(
 
 // ── Row mappers ───────────────────────────────────────────────────────────────
 //
-// turso::Row::get::<T>(idx) — T must implement turso_core::types::FromValue.
-// Supported: i64, f64, String, Option<i64>, Option<f64>, Option<String>.
-// bool and u64 are not native; cast via i64.
+// Column types must line up exactly with the schema in `controller.rs`:
+// BIGINT -> i64, INTEGER -> i32, BOOLEAN -> bool, TEXT -> String, REAL -> f32.
 
-fn row_to_message(row: &turso::Row) -> eyre::Result<model::Message> {
-    let role_ids_json: Option<String> = row.get(16)?;
+fn row_to_message(row: &sqlx::postgres::PgRow) -> eyre::Result<model::Message> {
+    let role_ids_json: Option<String> = row.try_get("mention_role_ids")?;
     let mention_role_ids: Vec<u64> = role_ids_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
     Ok(model::Message {
-        id: row.get::<i64>(0)? as u64,
-        channel_id: row.get::<i64>(1)? as u64,
-        guild_id: row.get::<Option<i64>>(2)?.map(|v| v as u64),
-        author_id: row.get::<i64>(3)? as u64,
-        content: row.get(4)?,
-        timestamp_ms: row.get(5)?,
-        edited_timestamp_ms: row.get(6)?,
-        tts: row.get::<i64>(7)? != 0,
-        mention_everyone: row.get::<i64>(8)? != 0,
-        pinned: row.get::<i64>(9)? != 0,
-        webhook_id: row.get::<Option<i64>>(10)?.map(|v| v as u64),
-        kind: model::MessageKind::from_discriminant(row.get(11)?),
-        kind_raw: row.get::<Option<i64>>(12)?.map(|v| v as u8),
-        application_id: row.get::<Option<i64>>(13)?.map(|v| v as u64),
-        flags: row.get::<Option<i64>>(14)?.map(|v| v as u64),
-        referenced_message_id: row.get::<Option<i64>>(15)?.map(|v| v as u64),
+        id: row.try_get::<i64, _>("id")? as u64,
+        channel_id: row.try_get::<i64, _>("channel_id")? as u64,
+        guild_id: row.try_get::<Option<i64>, _>("guild_id")?.map(|v| v as u64),
+        author_id: row.try_get::<i64, _>("author_id")? as u64,
+        content: row.try_get("content")?,
+        timestamp_ms: row.try_get("timestamp_ms")?,
+        edited_timestamp_ms: row.try_get("edited_timestamp_ms")?,
+        tts: row.try_get("tts")?,
+        mention_everyone: row.try_get("mention_everyone")?,
+        pinned: row.try_get("pinned")?,
+        webhook_id: row
+            .try_get::<Option<i64>, _>("webhook_id")?
+            .map(|v| v as u64),
+        kind: model::MessageKind::from_discriminant(row.try_get("kind")?),
+        kind_raw: row.try_get::<Option<i64>, _>("kind_raw")?.map(|v| v as u8),
+        application_id: row
+            .try_get::<Option<i64>, _>("application_id")?
+            .map(|v| v as u64),
+        flags: row.try_get::<Option<i64>, _>("flags")?.map(|v| v as u64),
+        referenced_message_id: row
+            .try_get::<Option<i64>, _>("referenced_message_id")?
+            .map(|v| v as u64),
         mention_role_ids,
-        embeds_json: row.get(17)?,
-        components_json: row.get(18)?,
-        poll_json: row.get(19)?,
-        nonce_json: row.get(20)?,
+        embeds_json: row.try_get("embeds_json")?,
+        components_json: row.try_get("components_json")?,
+        poll_json: row.try_get("poll_json")?,
+        nonce_json: row.try_get("nonce_json")?,
     })
 }
 
-fn row_to_user(row: &turso::Row) -> eyre::Result<model::User> {
+fn row_to_user(row: &sqlx::postgres::PgRow) -> eyre::Result<model::User> {
     Ok(model::User {
-        id: row.get::<i64>(0)? as u64,
-        username: row.get(1)?,
-        discriminator: row.get(2)?,
-        global_name: row.get(3)?,
-        avatar: row.get(4)?,
-        bot: row.get::<i64>(5)? != 0,
-        system: row.get::<i64>(6)? != 0,
-        public_flags: row.get::<Option<i64>>(7)?.map(|v| v as u64),
+        id: row.try_get::<i64, _>("id")? as u64,
+        username: row.try_get("username")?,
+        discriminator: row.try_get("discriminator")?,
+        global_name: row.try_get("global_name")?,
+        avatar: row.try_get("avatar")?,
+        bot: row.try_get("bot")?,
+        system: row.try_get("system")?,
+        public_flags: row
+            .try_get::<Option<i64>, _>("public_flags")?
+            .map(|v| v as u64),
     })
 }
 
-fn row_to_attachment(row: &turso::Row) -> eyre::Result<model::Attachment> {
+fn row_to_attachment(row: &sqlx::postgres::PgRow) -> eyre::Result<model::Attachment> {
     Ok(model::Attachment {
-        id: row.get::<i64>(0)? as u64,
-        message_id: row.get::<i64>(1)? as u64,
-        filename: row.get(2)?,
-        description: row.get(3)?,
-        content_type: row.get(4)?,
-        size: row.get::<i64>(5)? as u64,
-        url: row.get(6)?,
-        proxy_url: row.get(7)?,
-        height: row.get::<Option<i64>>(8)?.map(|v| v as u32),
-        width: row.get::<Option<i64>>(9)?.map(|v| v as u32),
-        ephemeral: row.get::<Option<i64>>(10)?.map(|v| v != 0),
-        duration_secs: row.get::<Option<f64>>(11)?.map(|v| v as f32),
-        waveform: row.get(12)?,
-        flags: row.get::<Option<i64>>(13)?.map(|v| v as u64),
+        id: row.try_get::<i64, _>("id")? as u64,
+        message_id: row.try_get::<i64, _>("message_id")? as u64,
+        filename: row.try_get("filename")?,
+        description: row.try_get("description")?,
+        content_type: row.try_get("content_type")?,
+        size: row.try_get::<i64, _>("size")? as u64,
+        url: row.try_get("url")?,
+        proxy_url: row.try_get("proxy_url")?,
+        height: row.try_get::<Option<i32>, _>("height")?.map(|v| v as u32),
+        width: row.try_get::<Option<i32>, _>("width")?.map(|v| v as u32),
+        ephemeral: row.try_get("ephemeral")?,
+        duration_secs: row.try_get("duration_secs")?,
+        waveform: row.try_get("waveform")?,
+        flags: row.try_get::<Option<i64>, _>("flags")?.map(|v| v as u64),
     })
 }
 
-fn row_to_reaction(row: &turso::Row) -> eyre::Result<model::Reaction> {
+fn row_to_reaction(row: &sqlx::postgres::PgRow) -> eyre::Result<model::Reaction> {
     Ok(model::Reaction {
-        id: Some(row.get::<i64>(0)? as u64),
-        message_id: row.get::<i64>(1)? as u64,
-        count: row.get::<i64>(2)? as u32,
-        me: row.get::<i64>(3)? != 0,
+        id: Some(row.try_get::<i64, _>("id")? as u64),
+        message_id: row.try_get::<i64, _>("message_id")? as u64,
+        count: row.try_get::<i32, _>("count")? as u32,
+        me: row.try_get("me")?,
         emoji: model::PartialEmoji {
-            id: row.get::<Option<i64>>(4)?.map(|v| v as u64),
-            name: row.get(5)?,
-            animated: row.get::<Option<i64>>(6)?.map(|v| v != 0),
+            id: row.try_get::<Option<i64>, _>("emoji_id")?.map(|v| v as u64),
+            name: row.try_get("emoji_name")?,
+            animated: row.try_get("emoji_animated")?,
         },
     })
 }
 
-fn row_to_sticker(row: &turso::Row) -> eyre::Result<model::StickerItem> {
+fn row_to_sticker(row: &sqlx::postgres::PgRow) -> eyre::Result<model::StickerItem> {
     Ok(model::StickerItem {
-        id: row.get::<i64>(0)? as u64,
-        message_id: row.get::<i64>(1)? as u64,
-        name: row.get(2)?,
-        format_type: row.get::<i64>(3)? as u8,
+        id: row.try_get::<i64, _>("id")? as u64,
+        message_id: row.try_get::<i64, _>("message_id")? as u64,
+        name: row.try_get("name")?,
+        format_type: row.try_get::<i32, _>("format_type")? as u8,
     })
 }
 
-async fn load_user(conn: &Connection, user_id: u64) -> eyre::Result<Option<model::User>> {
-    let mut rows = conn
-        .query(
-            "SELECT id, username, discriminator, global_name, avatar, bot, system, public_flags
-             FROM users WHERE id = ?1 LIMIT 1",
-            turso::params![user_id as i64],
-        )
-        .await?;
-    match rows.next().await? {
+async fn load_user(pool: &PgPool, user_id: u64) -> eyre::Result<Option<model::User>> {
+    let row = sqlx::query(
+        "SELECT id, username, discriminator, global_name, avatar, bot, system, public_flags
+         FROM users WHERE id = $1 LIMIT 1",
+    )
+    .bind(user_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    match row {
         Some(row) => Ok(Some(row_to_user(&row)?)),
         None => Ok(None),
     }
 }
 
-use turso::{Builder, Row};
-
 /// Direct 1:1 mapping of the `messages` table — no joins to attachments,
 /// reactions, mentions, or stickers. Sufficient for reply-chain/context
 /// building, which never needs those.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RawMessage {
     pub id: i64,
     pub channel_id: i64,
@@ -518,42 +669,12 @@ pub struct RawMessage {
     pub nonce_json: Option<String>,
 }
 
-impl TryFrom<&Row> for RawMessage {
-    type Error = turso::Error;
-
-    fn try_from(row: &Row) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: row.get(0)?,
-            channel_id: row.get(1)?,
-            guild_id: row.get(2)?,
-            author_id: row.get(3)?,
-            content: row.get(4)?,
-            timestamp_ms: row.get(5)?,
-            edited_timestamp_ms: row.get(6)?,
-            tts: row.get::<i64>(7)? != 0,
-            mention_everyone: row.get::<i64>(8)? != 0,
-            pinned: row.get::<i64>(9)? != 0,
-            webhook_id: row.get(10)?,
-            kind: row.get(11)?,
-            kind_raw: row.get(12)?,
-            application_id: row.get(13)?,
-            flags: row.get(14)?,
-            referenced_message_id: row.get(15)?,
-            mention_role_ids: row.get(16)?,
-            embeds_json: row.get(17)?,
-            components_json: row.get(18)?,
-            poll_json: row.get(19)?,
-            nonce_json: row.get(20)?,
-        })
-    }
-}
-
 impl RawMessage {
     pub fn to_context_string(&self) -> String {
         format!("[{}] {}", self.author_id, self.content)
     }
     pub fn get_string(&self) -> String {
-        format!("{}", self.content)
+        self.content.clone()
     }
 }
 
@@ -562,17 +683,17 @@ const MSG_COLS: &str = "id, channel_id, guild_id, author_id, content, timestamp_
     application_id, flags, referenced_message_id, mention_role_ids, embeds_json, \
     components_json, poll_json, nonce_json";
 
-pub async fn get_msg_chain(conn: &Connection, msg_id: i64) -> eyre::Result<Vec<RawMessage>> {
-    let sql = format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1");
-
+pub async fn get_msg_chain(pool: &PgPool, msg_id: i64) -> eyre::Result<Vec<RawMessage>> {
     let mut chain = Vec::new();
     let mut current_id = Some(msg_id);
 
     while let Some(id) = current_id {
-        let mut rows = conn.query(&sql, [id]).await?;
-        match rows.next().await? {
-            Some(row) => {
-                let msg = RawMessage::try_from(&row)?;
+        // TODO: Replace this with prepared statements
+        let sql = sqlx::AssertSqlSafe(format!("SELECT {MSG_COLS} FROM messages WHERE id = $1"));
+
+        let row: Option<RawMessage> = sqlx::query_as(sql).bind(id).fetch_optional(pool).await?;
+        match row {
+            Some(msg) => {
                 current_id = msg.referenced_message_id;
                 chain.push(msg);
             }
@@ -584,30 +705,25 @@ pub async fn get_msg_chain(conn: &Connection, msg_id: i64) -> eyre::Result<Vec<R
 }
 
 pub async fn get_unembedded(
-    conn: &Connection,
-    model: impl AsRef<str>,
+    pool: &PgPool,
+    table: &str,
     limit: u64,
 ) -> eyre::Result<Vec<::discord::Message>> {
-    let sql = "
-        SELECT m.id
-        FROM messages m
-        WHERE NOT EXISTS (
-          SELECT 1
-          FROM message_embeddings me
-          WHERE me.message_id = m.id
-            AND me.model_name = ?1
-        ) LIMIT ?2;
-    ";
+    // TODO: Replace this with prepared statements
+    let sql = sqlx::AssertSqlSafe(format!(
+        "SELECT m.id
+         FROM messages m
+         WHERE NOT EXISTS (
+           SELECT 1 FROM {table} me WHERE me.message_id = m.id
+         ) LIMIT $1"
+    ));
 
-    let mut rows = conn
-        .query(sql, [model.as_ref(), &limit.to_string()])
-        .await?;
+    let rows = sqlx::query(sql).bind(limit as i64).fetch_all(pool).await?;
+
     let mut msgs = vec![];
-
-    while let Some(row) = rows.next().await? {
-        let msg_id = row.get::<u64>(0)?;
-        let msg = load_message(conn, msg_id).await?;
-        if let Some(msg) = msg {
+    for row in rows {
+        let msg_id = row.try_get::<i64, _>(0)? as u64;
+        if let Some(msg) = load_message(pool, msg_id).await? {
             msgs.push(msg);
         }
     }
@@ -615,24 +731,16 @@ pub async fn get_unembedded(
     Ok(msgs)
 }
 
-pub async fn get_unembedded_total(conn: &Connection, model: impl AsRef<str>) -> eyre::Result<u64> {
-    let sql = "
-        SELECT COUNT(*)
-        FROM messages m
-        WHERE NOT EXISTS (
-          SELECT 1
-          FROM message_embeddings me
-          WHERE me.message_id = m.id
-            AND me.model_name = ?
-        );
-    ";
+pub async fn get_unembedded_total(pool: &PgPool, table: &str) -> eyre::Result<u64> {
+    // TODO: Replace this with prepared statements
+    let sql = sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*)
+         FROM messages m
+         WHERE NOT EXISTS (
+           SELECT 1 FROM {table} me WHERE me.message_id = m.id
+         )"
+    ));
 
-    let mut rows = conn.query(sql, [model.as_ref()]).await?;
-    let count = if let Some(row) = rows.next().await? {
-        row.get::<u64>(0)?
-    } else {
-        0
-    };
-
-    Ok(count)
+    let count: i64 = sqlx::query_scalar(sql).fetch_one(pool).await?;
+    Ok(count as u64)
 }

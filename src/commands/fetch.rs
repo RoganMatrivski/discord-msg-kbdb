@@ -2,6 +2,7 @@ use crate::{discord::ReqwestHttpClient, msg_db::controller::MsgDb};
 use color_eyre::Report;
 use discord::DiscordClient;
 use eyre::Context;
+use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run<I>(channel_ids: I, token: CancellationToken) -> Result<(), Report>
@@ -59,8 +60,6 @@ pub async fn run_id(ch_id: u64, token: CancellationToken) -> eyre::Result<()> {
         fill(&client, &mut db, ch_id, newest_id, Direction::After, token).await?;
     }
 
-    db.sync_push().await?;
-
     Ok(())
 }
 
@@ -116,18 +115,11 @@ async fn fill(
         let last_msg_id = msgs.last().unwrap().id;
         tracing::trace!(channel_id = %ch_id, batch_size = msgs.len(), "Processing batch");
 
-        let mut tx = db.conn.transaction().await?;
         for msg in msgs {
-            crate::msg_db::msg_fns::save(&mut tx, msg).await?;
+            db.add(msg).await?;
         }
-        tx.commit().await?;
 
-        if batch_amt > 512 {
-            db.sync_push().await?;
-            batch_amt = 0;
-        } else {
-            batch_amt += 1;
-        }
+        batch_amt += 1;
 
         cursor = last_msg_id;
     }

@@ -1,6 +1,4 @@
-use crate::msg_db::controller::MsgDb;
 use color_eyre::Report;
-use eyre::Context;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run(token: CancellationToken) -> Result<(), Report> {
@@ -8,10 +6,11 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
     let mut db = crate::statics::db().await?;
     let mut embed = crate::statics::embedder().await.lock().await;
     let model_name = embed.model_name.clone();
+    let dim = embed.dim.clone() as usize;
 
     let batch_size = 32;
     let unembedded_total =
-        crate::msg_db::msg_fns::get_unembedded_total(&db.conn, &model_name).await?;
+        crate::msg_db::msg_fns::get_unembedded_total(&db.pool, &model_name).await?;
 
     let pb = crate::MPB.add(indicatif::ProgressBar::new(unembedded_total as u64));
     pb.set_style(
@@ -25,7 +24,7 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
 
     let mut batch_count = 0;
     while let msgs =
-        crate::msg_db::msg_fns::get_unembedded(&db.conn, &model_name, batch_size).await?
+        crate::msg_db::msg_fns::get_unembedded(&db.pool, &model_name, batch_size).await?
         && !msgs.is_empty()
     {
         if token.is_cancelled() {
@@ -48,25 +47,17 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
         let embeds = embed.embed_vec(ctxes)?;
         tracing::debug!(batch = batch_count, "Successfully generated embeddings");
 
-        let tx = db.conn.transaction().await?;
-        let vecstore = crate::msg_db::VectorStore::new(&tx, &model_name);
+        let vecstore = db.vectors(&model_name, dim).await?;
 
         for (id, embed) in ids.into_iter().zip(embeds) {
             tracing::trace!(message_id = id, "Setting vector for message");
             vecstore.set(id, embed).await?
         }
 
-        tx.commit().await?;
         tracing::debug!(batch = batch_count, "Committed batch");
 
         pb.inc(batch_size);
-
-        if batch_count % 500 == 0 {
-            db.sync_push().await?;
-        }
     }
-
-    db.sync_push().await?;
 
     tracing::info!("Finished embed command");
     Ok(())

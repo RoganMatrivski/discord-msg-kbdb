@@ -1,68 +1,74 @@
 use eyre::Context;
 use itertools::Itertools;
-use turso::Connection;
+use sqlx::{PgPool, Row};
 
 use crate::msg_db::VectorStore;
 
 pub struct MsgDb {
-    pub(crate) conn: Connection,
-    // Keep the Database alive; dropping it closes the file.
-    _db: turso::sync::Database,
+    pub(crate) pool: PgPool,
 }
 
 // ── Schema ────────────────────────────────────────────────────────────────────
+//
+// NOTE: Discord snowflakes, timestamps, flags, sizes, and counts are all
+// stored as BIGINT. Postgres `INTEGER` is only 4 bytes and will overflow or
+// silently truncate 64-bit snowflake IDs — that was a bug in the old schema.
+//
+// `reactions.id` / `message_mentions.id` use `GENERATED ALWAYS AS IDENTITY`
+// (Postgres' equivalent of SQLite's `AUTOINCREMENT`) instead of the invalid
+// `INTEGER PRIMARY KEY AUTOINCREMENT` syntax.
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS guilds (
-    id          INTEGER PRIMARY KEY NOT NULL,
-    name        TEXT    NOT NULL,
+    id          BIGINT PRIMARY KEY NOT NULL,
+    name        TEXT   NOT NULL,
     icon        TEXT,
-    owner_id    INTEGER,
+    owner_id    BIGINT,
     description TEXT
 );
 
 CREATE TABLE IF NOT EXISTS channels (
-    id                  INTEGER PRIMARY KEY NOT NULL,
+    id                  BIGINT PRIMARY KEY NOT NULL,
     channel_type        INTEGER NOT NULL,
     name                TEXT,
     topic               TEXT,
-    last_message_id     INTEGER,
+    last_message_id     BIGINT,
     position            INTEGER,
-    parent_id           INTEGER,
-    nsfw                INTEGER,
+    parent_id           BIGINT,
+    nsfw                BOOLEAN,
     rate_limit_per_user INTEGER,
-    guild_id            INTEGER REFERENCES guilds(id)
+    guild_id            BIGINT REFERENCES guilds(id)
 );
 CREATE INDEX IF NOT EXISTS channels_guild_id ON channels(guild_id);
 
 CREATE TABLE IF NOT EXISTS users (
-    id             INTEGER PRIMARY KEY NOT NULL,
+    id             BIGINT PRIMARY KEY NOT NULL,
     username       TEXT    NOT NULL,
     discriminator  TEXT,
     global_name    TEXT,
     avatar         TEXT,
-    bot            INTEGER NOT NULL DEFAULT 0,
-    system         INTEGER NOT NULL DEFAULT 0,
-    public_flags   INTEGER
+    bot            BOOLEAN NOT NULL DEFAULT FALSE,
+    system         BOOLEAN NOT NULL DEFAULT FALSE,
+    public_flags   BIGINT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-    id                    INTEGER PRIMARY KEY NOT NULL,
-    channel_id            INTEGER NOT NULL,
-    guild_id              INTEGER,
-    author_id             INTEGER NOT NULL REFERENCES users(id),
+    id                    BIGINT PRIMARY KEY NOT NULL,
+    channel_id            BIGINT NOT NULL,
+    guild_id              BIGINT,
+    author_id             BIGINT NOT NULL REFERENCES users(id),
     content               TEXT    NOT NULL,
-    timestamp_ms          INTEGER NOT NULL,
-    edited_timestamp_ms   INTEGER,
-    tts                   INTEGER NOT NULL DEFAULT 0,
-    mention_everyone      INTEGER NOT NULL DEFAULT 0,
-    pinned                INTEGER NOT NULL DEFAULT 0,
-    webhook_id            INTEGER,
-    kind                  INTEGER NOT NULL DEFAULT 0,
-    kind_raw              INTEGER,
-    application_id        INTEGER,
-    flags                 INTEGER,
-    referenced_message_id INTEGER,
+    timestamp_ms          BIGINT NOT NULL,
+    edited_timestamp_ms   BIGINT,
+    tts                   BOOLEAN NOT NULL DEFAULT FALSE,
+    mention_everyone      BOOLEAN NOT NULL DEFAULT FALSE,
+    pinned                BOOLEAN NOT NULL DEFAULT FALSE,
+    webhook_id            BIGINT,
+    kind                  BIGINT NOT NULL DEFAULT 0,
+    kind_raw              BIGINT,
+    application_id        BIGINT,
+    flags                 BIGINT,
+    referenced_message_id BIGINT,
     mention_role_ids      TEXT    NOT NULL DEFAULT '[]',
     embeds_json           TEXT,
     components_json       TEXT,
@@ -73,157 +79,106 @@ CREATE INDEX IF NOT EXISTS messages_channel_id ON messages(channel_id);
 CREATE INDEX IF NOT EXISTS messages_author_id  ON messages(author_id);
 
 CREATE TABLE IF NOT EXISTS attachments (
-    id            INTEGER PRIMARY KEY NOT NULL,
-    message_id    INTEGER NOT NULL REFERENCES messages(id),
+    id            BIGINT PRIMARY KEY NOT NULL,
+    message_id    BIGINT NOT NULL REFERENCES messages(id),
     filename      TEXT    NOT NULL,
     description   TEXT,
     content_type  TEXT,
-    size          INTEGER NOT NULL,
+    size          BIGINT  NOT NULL,
     url           TEXT    NOT NULL,
     proxy_url     TEXT    NOT NULL,
     height        INTEGER,
     width         INTEGER,
-    ephemeral     INTEGER,
+    ephemeral     BOOLEAN,
     duration_secs REAL,
     waveform      TEXT,
-    flags         INTEGER
+    flags         BIGINT
 );
 CREATE INDEX IF NOT EXISTS attachments_message_id ON attachments(message_id);
 
 CREATE TABLE IF NOT EXISTS reactions (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id     INTEGER NOT NULL REFERENCES messages(id),
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    message_id     BIGINT NOT NULL REFERENCES messages(id),
     count          INTEGER NOT NULL,
-    me             INTEGER NOT NULL DEFAULT 0,
-    emoji_id       INTEGER,
+    me             BOOLEAN NOT NULL DEFAULT FALSE,
+    emoji_id       BIGINT,
     emoji_name     TEXT,
-    emoji_animated INTEGER
+    emoji_animated BOOLEAN
 );
 CREATE INDEX IF NOT EXISTS reactions_message_id ON reactions(message_id);
 
 CREATE TABLE IF NOT EXISTS message_mentions (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id INTEGER NOT NULL REFERENCES messages(id),
-    user_id    INTEGER NOT NULL REFERENCES users(id)
+    id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    message_id BIGINT NOT NULL REFERENCES messages(id),
+    user_id    BIGINT NOT NULL REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS mentions_message_id ON message_mentions(message_id);
 CREATE INDEX IF NOT EXISTS mentions_user_id    ON message_mentions(user_id);
 
 CREATE TABLE IF NOT EXISTS sticker_items (
-    id          INTEGER PRIMARY KEY NOT NULL,
-    message_id  INTEGER NOT NULL REFERENCES messages(id),
+    id          BIGINT PRIMARY KEY NOT NULL,
+    message_id  BIGINT NOT NULL REFERENCES messages(id),
     name        TEXT    NOT NULL,
     format_type INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sticker_items_message_id ON sticker_items(message_id);
 
-CREATE TABLE IF NOT EXISTS message_embeddings (
-    message_id INTEGER PRIMARY KEY NOT NULL,
-    model_name TEXT    NOT NULL,
-    vector     BLOB    NOT NULL,
-    FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_me_model_message
-ON message_embeddings(model_name, message_id);
+-- Embedding storage is per-model: `MsgDb::vectors(model_name, dim)` creates
+-- (and registers, in `embedding_models`) a dedicated
+-- `message_embeddings_<slug>` table sized to that model's dimension the
+-- first time it's used. See msg_fns::ensure_embedding_table.
 ";
 
 // ── MsgDb ─────────────────────────────────────────────────────────────────────
 
-pub fn get_turso_auths() -> Option<(String, String)> {
-    if let (Ok(url), Ok(token)) = (
-        std::env::var("TURSO_DATABASE_URL"),
-        std::env::var("TURSO_AUTH_TOKEN"),
-    ) {
-        Some((url, token))
-    } else {
-        None
-    }
-}
-
 #[allow(dead_code)]
 impl MsgDb {
-    /// Open (or create) the local SQLite database.
-    ///
-    /// Cloud sync is handled externally via `turso_sync_sdk_kit` — call
-    /// `turso_pull` before `new()` and `turso_push` after `close()` if you
-    /// want Turso Cloud replication.  The `turso` crate itself is local-only.
+    /// Open (or create) the Postgres-backed database and apply the schema.
     pub async fn new() -> eyre::Result<Self> {
-        let db_path = crate::APP_DIRECTORIES.data.join("app.db");
-        tracing::debug!(?db_path, "Opening turso database");
+        let database_url = std::env::var("DATABASE_URL")
+            .wrap_err("DATABASE_URL must be set for Postgres connection")?;
 
-        let db = if let Some((url, token)) = get_turso_auths() {
-            turso::sync::Builder::new_remote(db_path.to_string_lossy().as_ref())
-                .with_remote_url(url)
-                .with_auth_token(token)
-        } else {
-            turso::sync::Builder::new_remote(db_path.to_string_lossy().as_ref())
-        }
-        .build()
-        .await
-        .wrap_err("Failed to open turso database")?;
-
-        let conn = db
-            .connect()
+        let pool = sqlx::PgPool::connect(&database_url)
             .await
-            .wrap_err("Failed to connect to database")?;
+            .wrap_err("Failed to connect to Postgres")?;
 
-        // Apply schema — all statements are CREATE IF NOT EXISTS, so this is safe
-        // to run on every startup.
-        conn.execute_batch(SCHEMA)
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+            .execute(&pool)
+            .await
+            .wrap_err("Failed to create pgvector extension")?;
+
+        sqlx::raw_sql(SCHEMA)
+            .execute(&pool)
             .await
             .wrap_err("Failed to apply schema")?;
 
-        db.checkpoint().await?;
-
-        let s = Self { conn, _db: db };
-        s.sync_pull().await?;
-
-        Ok(s)
+        Ok(Self { pool })
     }
 
-    pub async fn sync_push(&self) -> eyre::Result<()> {
-        if get_turso_auths().is_none() {
-            tracing::info!("Skipping syncing since Turso creds not specified");
-            return Ok(());
-        }
-
-        tracing::info!("Syncing to cloud");
-        self._db.push().await.wrap_err("Failed to push changes")?;
-        self._db
-            .checkpoint()
-            .await
-            .wrap_err("Failed to do checkpoint")
+    /// Wrap an existing pool (useful for tests / sharing a pool across services).
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
     }
 
-    pub async fn sync_pull(&self) -> eyre::Result<()> {
-        if get_turso_auths().is_none() {
-            tracing::info!("Skipping syncing since Turso creds not specified");
-            return Ok(());
-        }
-
-        tracing::info!("Syncing from cloud");
-        if !self._db.pull().await.wrap_err("Failed to pull changes")? {
-            tracing::info!("No changes were made from sync pull")
-        };
-
-        self._db
-            .checkpoint()
-            .await
-            .wrap_err("Failed to do checkpoint")
+    /// Closes the underlying connection pool, waiting for in-flight
+    /// connections to finish. Postgres has no WAL-flush step like SQLite, so
+    /// this is just a clean pool shutdown.
+    pub async fn close(self) -> eyre::Result<()> {
+        self.pool.close().await;
+        Ok(())
     }
 
-    // ── Public API ────────────────────────────────────────────────────────────\
+    // ── Public API ────────────────────────────────────────────────────────────
 
     pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
         tracing::trace!(msg_id = msg.id.0, "Saving message");
-        super::msg_fns::save(&self.conn, msg).await?;
+        super::msg_fns::save(&self.pool, msg).await?;
         tracing::trace!("Done!");
         Ok(())
     }
 
     pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        super::msg_fns::load_message(&self.conn, msg_id).await
+        super::msg_fns::load_message(&self.pool, msg_id).await
     }
 
     pub async fn get_next(
@@ -254,7 +209,7 @@ impl MsgDb {
         &self,
         msg: &::discord::Message,
     ) -> eyre::Result<Vec<super::msg_fns::RawMessage>> {
-        super::msg_fns::get_msg_chain(&self.conn, msg.id.0 as i64).await
+        super::msg_fns::get_msg_chain(&self.pool, msg.id.0 as i64).await
     }
 
     pub async fn get_context(
@@ -347,18 +302,25 @@ impl MsgDb {
 
     pub fn channel<'db>(&'db self, channel_id: u64) -> ChannelMsgDb<'db> {
         ChannelMsgDb {
-            conn: &self.conn,
+            pool: &self.pool,
             channel_id,
         }
     }
 
-    pub fn vectors<'db>(&'db self, model_name: impl ToString) -> VectorStore<'db> {
-        VectorStore::new(&self.conn, model_name)
+    /// `dim` is the embedding dimension the given model produces (e.g. 1536
+    /// for OpenAI text-embedding-3-small). Only matters the first time a
+    /// given `model_name` is used — see `VectorStore::connect`.
+    pub async fn vectors(
+        &self,
+        model_name: impl ToString,
+        dim: usize,
+    ) -> eyre::Result<VectorStore> {
+        VectorStore::connect(self.pool.clone(), model_name, dim).await
     }
 }
 
 pub struct ChannelMsgDb<'a> {
-    pub(crate) conn: &'a Connection,
+    pub(crate) pool: &'a PgPool,
     pub(crate) channel_id: u64,
 }
 
@@ -366,80 +328,85 @@ pub struct ChannelMsgDb<'a> {
 impl<'a> ChannelMsgDb<'a> {
     pub async fn get_oldest(&self) -> eyre::Result<Option<::discord::Message>> {
         let id = query_single_id(
-            self.conn,
-            "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id ASC LIMIT 1",
-            turso::params![self.channel_id as i64],
+            self.pool,
+            "SELECT id FROM messages WHERE channel_id = $1 ORDER BY id ASC LIMIT 1",
+            self.channel_id as i64,
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.conn, id).await,
+            Some(id) => super::msg_fns::load_message(self.pool, id).await,
             None => Ok(None),
         }
     }
 
     pub async fn get_newest(&self) -> eyre::Result<Option<::discord::Message>> {
         let id = query_single_id(
-            self.conn,
-            "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT 1",
-            turso::params![self.channel_id as i64],
+            self.pool,
+            "SELECT id FROM messages WHERE channel_id = $1 ORDER BY id DESC LIMIT 1",
+            self.channel_id as i64,
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.conn, id).await,
+            Some(id) => super::msg_fns::load_message(self.pool, id).await,
             None => Ok(None),
         }
     }
 
     pub async fn get_next(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        let id = query_single_id(
-            self.conn,
-            "SELECT id FROM messages WHERE channel_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT 1",
-            turso::params![self.channel_id as i64, msg_id as i64],
+        let id = query_single_id_2(
+            self.pool,
+            "SELECT id FROM messages WHERE channel_id = $1 AND id > $2 ORDER BY id ASC LIMIT 1",
+            self.channel_id as i64,
+            msg_id as i64,
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.conn, id).await,
+            Some(id) => super::msg_fns::load_message(self.pool, id).await,
             None => Ok(None),
         }
     }
 
     pub async fn get_prev(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        let id = query_single_id(
-            self.conn,
-            "SELECT id FROM messages WHERE channel_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1",
-            turso::params![self.channel_id as i64, msg_id as i64],
+        let id = query_single_id_2(
+            self.pool,
+            "SELECT id FROM messages WHERE channel_id = $1 AND id < $2 ORDER BY id DESC LIMIT 1",
+            self.channel_id as i64,
+            msg_id as i64,
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.conn, id).await,
+            Some(id) => super::msg_fns::load_message(self.pool, id).await,
             None => Ok(None),
         }
     }
 
     pub async fn get_messages(&self, limit: usize) -> eyre::Result<Vec<::discord::Message>> {
-        super::msg_fns::load_messages_in_channel(self.conn, self.channel_id, limit).await
-    }
-}
-
-impl MsgDb {
-    pub fn close(self) -> eyre::Result<()> {
-        // Drop conn first, then db — this flushes the WAL.
-        drop(self.conn);
-        drop(self._db);
-        Ok(())
+        super::msg_fns::load_messages_in_channel(self.pool, self.channel_id, limit).await
     }
 }
 
 // ── Helper: fetch a single id column ─────────────────────────────────────────
 
-async fn query_single_id(
-    conn: &Connection,
-    sql: &str,
-    params: impl turso::IntoParams,
+async fn query_single_id(pool: &PgPool, sql: impl ToString, p1: i64) -> eyre::Result<Option<u64>> {
+    // TODO: Check if this is safe
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .bind(p1)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.get::<i64, _>(0) as u64))
+}
+
+async fn query_single_id_2(
+    pool: &PgPool,
+    sql: impl ToString,
+    p1: i64,
+    p2: i64,
 ) -> eyre::Result<Option<u64>> {
-    let mut rows = conn.query(sql, params).await?;
-    match rows.next().await? {
-        Some(row) => Ok(Some(row.get::<i64>(0)? as u64)),
-        None => Ok(None),
-    }
+    // TODO: Check if this is safe
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .bind(p1)
+        .bind(p2)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.get::<i64, _>(0) as u64))
 }
