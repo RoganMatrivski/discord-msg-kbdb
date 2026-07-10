@@ -49,10 +49,14 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
 
         let vecstore = db.vectors(&model_name, dim).await?;
 
-        for (id, embed) in ids.into_iter().zip(embeds) {
-            tracing::trace!(message_id = id, "Setting vector for message");
-            vecstore.set(id, embed).await?
-        }
+        vecstore
+            .set_batch(ids.into_iter().zip(embeds).collect::<Vec<_>>())
+            .await?;
+
+        // for (id, embed) in ids.into_iter().zip(embeds) {
+        //     tracing::trace!(message_id = id, "Setting vector for message");
+        //     vecstore.set(id, embed).await?
+        // }
 
         tracing::debug!(batch = batch_count, "Committed batch");
 

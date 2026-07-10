@@ -170,6 +170,13 @@ impl MsgDb {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
+    pub async fn add_batch(&self, msgs: Vec<::discord::Message>) -> eyre::Result<()> {
+        tracing::trace!(count = msgs.len(), "Saving batch of messages");
+        super::msg_fns::save_batch(&self.pool, msgs).await?;
+        tracing::trace!("Batch saved!");
+        Ok(())
+    }
+
     pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
         tracing::trace!(msg_id = msg.id.0, "Saving message");
         super::msg_fns::save(&self.pool, msg).await?;
@@ -382,6 +389,13 @@ impl<'a> ChannelMsgDb<'a> {
 
     pub async fn get_messages(&self, limit: usize) -> eyre::Result<Vec<::discord::Message>> {
         super::msg_fns::load_messages_in_channel(self.pool, self.channel_id, limit).await
+    }
+
+    pub async fn get_messages_batch(
+        &self,
+        message_ids: &[u64],
+    ) -> eyre::Result<Vec<::discord::Message>> {
+        super::msg_fns::load_messages_batch(self.pool, message_ids).await
     }
 }
 

@@ -76,8 +76,6 @@ async fn fill(
     dir: Direction,
     token: CancellationToken,
 ) -> eyre::Result<()> {
-    let mut batch_amt = 0;
-
     loop {
         if token.is_cancelled() {
             return Ok(());
@@ -115,11 +113,7 @@ async fn fill(
         let last_msg_id = msgs.last().unwrap().id;
         tracing::trace!(channel_id = %ch_id, batch_size = msgs.len(), "Processing batch");
 
-        for msg in msgs {
-            db.add(msg).await?;
-        }
-
-        batch_amt += 1;
+        db.add_batch(msgs).await?;
 
         cursor = last_msg_id;
     }
