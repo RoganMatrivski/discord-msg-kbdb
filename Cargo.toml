@@ -41,17 +41,31 @@ tracing = "0.1.41"
 tracing-error = "0.2.1"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 
-[target.'cfg(target_os = "windows")'.dependencies]
-ort = { version = "2.0.0-rc.12" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-ort = { version = "2.0.0-rc.12" }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "copy-dylibs", "download-binaries"] }
 
 [features]
 default = []
-# `cargo build --features accel` pulls in the GPU backend for whichever
-# platform you're building on. Plain `cargo build` stays GPU-free.
-accel = ["ort/directml", "ort/webgpu"]
+
+# --- Windows ---
+windows-x64         = ["ort/directml", "ort/xnnpack"]
+windows-x64-cuda     = ["ort/cuda", "ort/tensorrt", "ort/directml", "ort/xnnpack"]
+windows-x64-webgpu   = ["ort/webgpu", "ort/directml", "ort/xnnpack"]
+windows-arm64       = ["ort/directml", "ort/xnnpack"]
+
+# --- macOS ---
+macos-x64           = ["ort/coreml", "ort/xnnpack"]
+macos-arm64         = ["ort/coreml", "ort/xnnpack"]
+macos-arm64-webgpu   = ["ort/webgpu", "ort/coreml", "ort/xnnpack"]
+
+# --- Linux ---
+linux-x64           = ["ort/xnnpack"]
+linux-x64-cuda       = ["ort/cuda", "ort/tensorrt", "ort/xnnpack"]
+linux-x64-webgpu     = ["ort/webgpu", "ort/xnnpack"]
+linux-arm64         = ["ort/xnnpack"]
 
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -38,13 +38,12 @@ static EMBEDDER: OnceLock<Mutex<Embedder>> = OnceLock::new();
 pub async fn embedder() -> &'static Mutex<Embedder> {
     tracing::trace!("Init embedder");
     EMBEDDER.get_or_init(|| {
-        {
-            let embed_opt =
-                fastembed::InitOptions::new(fastembed::EmbeddingModel::NomicEmbedTextV15)
-                    .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
-                    // .with_execution_providers(execution_providers_for(accel))
-                    .with_show_download_progress(true);
-            Mutex::new(Embedder::new(embed_opt).expect("Failed initializing embedder"))
-        }
+        let embed_opt = fastembed::InitOptions::new(fastembed::EmbeddingModel::NomicEmbedTextV15)
+            .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
+            .with_execution_providers(crate::accel::execution_providers_for(
+                crate::accel::Accel::Gpu,
+            ))
+            .with_show_download_progress(true);
+        Mutex::new(Embedder::new(embed_opt).expect("Failed initializing embedder"))
     })
 }
