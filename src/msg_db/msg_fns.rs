@@ -1128,14 +1128,57 @@ pub async fn load_messages_batch(
     author_ids.sort_unstable();
     author_ids.dedup();
 
-    let author_rows = sqlx::query(
+    // 3. Attachments, reactions, mentions, stickers, and authors —
+    //    run these in parallel as they only depend on message/ref IDs.
+    let authors_fut = sqlx::query(
         "SELECT id, username, discriminator, global_name, avatar, bot, system, public_flags
          FROM users WHERE id = ANY($1)",
     )
     .bind(&author_ids)
-    .fetch_all(pool)
-    .await
-    .wrap_err("batch load authors")?;
+    .fetch_all(pool);
+
+    let attach_fut = sqlx::query(
+        "SELECT id, message_id, filename, description, content_type,
+                size, url, proxy_url, height, width,
+                ephemeral, duration_secs, waveform, flags
+         FROM attachments WHERE message_id = ANY($1)",
+    )
+    .bind(&all_ids)
+    .fetch_all(pool);
+
+    let reaction_fut = sqlx::query(
+        "SELECT id, message_id, count, me, emoji_id, emoji_name, emoji_animated
+         FROM reactions WHERE message_id = ANY($1)",
+    )
+    .bind(&all_ids)
+    .fetch_all(pool);
+
+    let mention_fut = sqlx::query(
+        "SELECT mm.message_id, u.id, u.username, u.discriminator, u.global_name,
+                u.avatar, u.bot, u.system, u.public_flags
+         FROM message_mentions mm
+         JOIN users u ON u.id = mm.user_id
+         WHERE mm.message_id = ANY($1)",
+    )
+    .bind(&all_ids)
+    .fetch_all(pool);
+
+    let sticker_fut = sqlx::query(
+        "SELECT id, message_id, name, format_type
+         FROM sticker_items WHERE message_id = ANY($1)",
+    )
+    .bind(&all_ids)
+    .fetch_all(pool);
+
+    let (author_rows, attach_rows, reaction_rows, mention_rows, sticker_rows) = futures::try_join!(
+        authors_fut,
+        attach_fut,
+        reaction_fut,
+        mention_fut,
+        sticker_fut
+    )
+    .wrap_err("batch load related data")?;
+
     let authors: std::collections::HashMap<u64, model::User> = author_rows
         .iter()
         .map(row_to_user)
@@ -1144,18 +1187,6 @@ pub async fn load_messages_batch(
         .map(|u| (u.id, u))
         .collect();
 
-    // 3. Attachments, reactions, mentions, stickers — one query each,
-    //    covering the primary set + referenced set, grouped by message_id.
-    let attach_rows = sqlx::query(
-        "SELECT id, message_id, filename, description, content_type,
-                size, url, proxy_url, height, width,
-                ephemeral, duration_secs, waveform, flags
-         FROM attachments WHERE message_id = ANY($1)",
-    )
-    .bind(&all_ids)
-    .fetch_all(pool)
-    .await
-    .wrap_err("batch load attachments")?;
     let mut attachments_by_msg: std::collections::HashMap<u64, Vec<model::Attachment>> =
         std::collections::HashMap::new();
     for row in &attach_rows {
@@ -1163,14 +1194,6 @@ pub async fn load_messages_batch(
         attachments_by_msg.entry(a.message_id).or_default().push(a);
     }
 
-    let reaction_rows = sqlx::query(
-        "SELECT id, message_id, count, me, emoji_id, emoji_name, emoji_animated
-         FROM reactions WHERE message_id = ANY($1)",
-    )
-    .bind(&all_ids)
-    .fetch_all(pool)
-    .await
-    .wrap_err("batch load reactions")?;
     let mut reactions_by_msg: std::collections::HashMap<u64, Vec<model::Reaction>> =
         std::collections::HashMap::new();
     for row in &reaction_rows {
@@ -1178,17 +1201,6 @@ pub async fn load_messages_batch(
         reactions_by_msg.entry(r.message_id).or_default().push(r);
     }
 
-    let mention_rows = sqlx::query(
-        "SELECT mm.message_id, u.id, u.username, u.discriminator, u.global_name,
-                u.avatar, u.bot, u.system, u.public_flags
-         FROM message_mentions mm
-         JOIN users u ON u.id = mm.user_id
-         WHERE mm.message_id = ANY($1)",
-    )
-    .bind(&all_ids)
-    .fetch_all(pool)
-    .await
-    .wrap_err("batch load mentions")?;
     let mut mentions_by_msg: std::collections::HashMap<u64, Vec<model::User>> =
         std::collections::HashMap::new();
     for row in &mention_rows {
@@ -1197,14 +1209,6 @@ pub async fn load_messages_batch(
         mentions_by_msg.entry(msg_id).or_default().push(u);
     }
 
-    let sticker_rows = sqlx::query(
-        "SELECT id, message_id, name, format_type
-         FROM sticker_items WHERE message_id = ANY($1)",
-    )
-    .bind(&all_ids)
-    .fetch_all(pool)
-    .await
-    .wrap_err("batch load stickers")?;
     let mut stickers_by_msg: std::collections::HashMap<u64, Vec<model::StickerItem>> =
         std::collections::HashMap::new();
     for row in &sticker_rows {

@@ -62,42 +62,48 @@ impl VectorStore {
             .await
     }
 
+    /// Returns messages nearest to the given vector using cosine distance.
+    ///
+    /// Accuracy can be improved by increasing `ef_search` (default is 40).
+    /// This is a convenience wrapper around `nearest_to_ex`.
     pub async fn nearest_to(
         &self,
         vector: Vec<f32>,
         limit: usize,
     ) -> eyre::Result<Vec<(discord::Message, f64)>> {
-        use sqlx::Row;
+        self.nearest_to_ex(vector, limit, None).await
+    }
 
+    /// Extended version of `nearest_to` that allows tuning the HNSW search.
+    /// `ef_search` (HNSW) controls the accuracy/speed tradeoff (higher = more accurate).
+    pub async fn nearest_to_ex(
+        &self,
+        vector: Vec<f32>,
+        limit: usize,
+        ef_search: Option<usize>,
+    ) -> eyre::Result<Vec<(discord::Message, f64)>> {
         let v = pgvector::Vector::from(vector);
 
-        // `self.table_name` came out of `ensure_embedding_table`, which only
-        // ever produces it via `sanitize_model_name` — safe to interpolate.
-        let sql = sqlx::AssertSqlSafe(format!(
-            "SELECT message_id, (vector <=> $1) as distance
-             FROM {table}
-             ORDER BY distance
-             LIMIT $2",
-            table = self.table_name
-        ));
+        // If ef_search is provided, we need a transaction to set it locally for this session/query.
+        let (ordered_ids, ordered_distances) = if let Some(ef) = ef_search {
+            let mut tx = self.pool.begin().await?;
+            // SET LOCAL only persists for the duration of the transaction.
+            let set_sql = sqlx::AssertSqlSafe(format!("SET LOCAL hnsw.ef_search = {}", ef));
+            sqlx::query(set_sql).execute(&mut *tx).await?;
 
-        let rows = sqlx::query(sql)
-            .bind(v)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await?;
+            let res = self.fetch_nearest_ids(&mut *tx, v, limit).await?;
+            tx.commit().await?;
+            res
+        } else {
+            self.fetch_nearest_ids(&self.pool, v, limit).await?
+        };
 
-        // Collect ids + distances first, then batch-load all messages in one
-        // query instead of one `load_message` call per row (was N+1).
-        let mut ordered_ids = Vec::with_capacity(rows.len());
-        let mut distances = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let message_id = row.try_get::<i64, _>("message_id")? as u64;
-            let distance: Option<f64> = row.try_get("distance")?;
-            ordered_ids.push(message_id);
-            distances.insert(message_id, distance.unwrap_or(0.0));
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
         }
 
+        // Collect full message objects in a single batch.
+        // NOTE: load_messages_batch is the main latency bottleneck as it performs multiple queries.
         let messages = super::msg_fns::load_messages_batch(&self.pool, &ordered_ids).await?;
         let mut by_id: HashMap<u64, discord::Message> =
             messages.into_iter().map(|m| (m.id.0, m)).collect();
@@ -105,12 +111,51 @@ impl VectorStore {
         // Re-assemble in original (distance-sorted) order; skip ids whose
         // message row is missing (e.g. deleted since embedding was stored).
         let mut results = Vec::with_capacity(ordered_ids.len());
-        for id in ordered_ids {
+        for (id, distance) in ordered_ids.into_iter().zip(ordered_distances) {
             if let Some(msg) = by_id.remove(&id) {
-                let distance = distances[&id];
                 results.push((msg, distance));
             }
         }
         Ok(results)
+    }
+
+    async fn fetch_nearest_ids<'e, E>(
+        &self,
+        executor: E,
+        vector: pgvector::Vector,
+        limit: usize,
+    ) -> eyre::Result<(Vec<u64>, Vec<f64>)>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        use sqlx::Row;
+
+        // `self.table_name` came out of `ensure_embedding_table`, which only
+        // ever produces it via `sanitize_model_name` — safe to interpolate.
+        // We use the full expression in ORDER BY to ensure index usage.
+        let sql = sqlx::AssertSqlSafe(format!(
+            "SELECT message_id, (vector <=> $1) as distance
+             FROM {table}
+             ORDER BY vector <=> $1
+             LIMIT $2",
+            table = self.table_name
+        ));
+
+        let rows = sqlx::query(sql)
+            .bind(vector)
+            .bind(limit as i64)
+            .fetch_all(executor)
+            .await?;
+
+        let mut ordered_ids = Vec::with_capacity(rows.len());
+        let mut ordered_distances = Vec::with_capacity(rows.len());
+        for row in rows {
+            let message_id = row.try_get::<i64, _>("message_id")? as u64;
+            let distance: f64 = row.try_get::<Option<f64>, _>("distance")?.unwrap_or(0.0);
+            ordered_ids.push(message_id);
+            ordered_distances.push(distance);
+        }
+
+        Ok((ordered_ids, ordered_distances))
     }
 }
