@@ -84,6 +84,55 @@ pub async fn ensure_embedding_table(
                  name can't change dimension"
             ));
         }
+
+        // Don't trust the registry blindly — it only records that a table
+        // was *supposed* to exist, not that it still does. If the table's
+        // gone (dropped manually, rolled-back migration, stale row from an
+        // older version of this code, etc.), a bare "trust the cache"
+        // return here surfaces later as a confusing `relation "..." does
+        // not exist` error deep inside some unrelated query, instead of a
+        // clear failure right where the mismatch actually is.
+        let table_exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&existing_table)
+            .fetch_one(pool)
+            .await
+            .wrap_err("check existing embedding table exists")?;
+
+        if table_exists {
+            return Ok(existing_table);
+        }
+
+        tracing::warn!(
+            model_name,
+            table = existing_table.as_str(),
+            "embedding_models registry pointed at a table that no longer exists — recreating it"
+        );
+        // Fall through to the creation path below, reusing the registered
+        // table name rather than deriving a fresh one, so anything that
+        // already stored `existing_table` elsewhere doesn't go stale too.
+        let mut tx = pool
+            .begin()
+            .await
+            .wrap_err("begin recreate-missing-table tx")?;
+
+        // TODO: Replace this with prepared statements
+        let create_sql = sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE IF NOT EXISTS {existing_table} (
+                message_id BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                vector     VECTOR({dim}) NOT NULL
+            )"
+        ));
+        sqlx::query(create_sql)
+            .execute(&mut *tx)
+            .await
+            .wrap_err("recreate missing embedding table")?;
+
+        tx.commit()
+            .await
+            .wrap_err("commit recreate-missing-table tx")?;
+
+        ensure_embedding_index(pool, &existing_table).await?;
+
         return Ok(existing_table);
     }
 
@@ -121,21 +170,40 @@ pub async fn ensure_embedding_table(
         .await
         .wrap_err("create embedding table")?;
 
-    // TODO: Replace this with prepared statements
-    let index_sql = sqlx::AssertSqlSafe(format!(
-        "CREATE INDEX IF NOT EXISTS {table}_hnsw_idx ON {table} \
-         USING hnsw (vector vector_cosine_ops)"
-    ));
-    sqlx::query(index_sql)
-        .execute(&mut *tx)
-        .await
-        .wrap_err("create embedding index")?;
-
     tx.commit()
         .await
         .wrap_err("commit ensure_embedding_table tx")?;
 
+    // Index creation is deliberately NOT part of the transaction above.
+    // `CREATE INDEX CONCURRENTLY` is required here (a plain `CREATE INDEX`
+    // would lock the table against writes for the whole build, which is
+    // rough once this table has real row counts) — and Postgres flatly
+    // refuses to run `CONCURRENTLY` inside a transaction block, so it has
+    // to be its own statement against the plain pool, after commit.
+    ensure_embedding_index(pool, &table).await?;
+
     Ok(table)
+}
+
+/// Builds the HNSW index for an embedding table if it doesn't already exist.
+/// Uses `CONCURRENTLY` so it doesn't block writes/reads against the table
+/// while building — which does mean it can't run inside a transaction, and
+/// takes longer than a plain `CREATE INDEX` would.
+///
+/// Call this once per model at app startup (after `ensure_embedding_table`),
+/// not on a hot path — a concurrent HNSW build on a large table is not
+/// instant, even though it doesn't block other queries while it runs.
+pub async fn ensure_embedding_index(pool: &PgPool, table: &str) -> eyre::Result<()> {
+    // TODO: Replace this with prepared statements
+    let index_sql = sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS {table}_hnsw_idx ON {table} \
+         USING hnsw (vector vector_cosine_ops)"
+    ));
+    sqlx::query(index_sql)
+        .execute(pool)
+        .await
+        .wrap_err("create embedding index")?;
+    Ok(())
 }
 
 #[tracing::instrument(skip(pool, vector))]
