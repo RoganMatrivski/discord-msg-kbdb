@@ -25,9 +25,15 @@ impl Embedder {
 
     pub fn embed_vec(&mut self, texts: Vec<String>) -> eyre::Result<Vec<Vec<f32>>> {
         let texts_len = texts.len();
-        self.model
+        let embeddings = self
+            .model
             .embed(texts, Some(texts_len))
-            .map_err(|e| eyre::eyre!(e))
+            .map_err(|e| eyre::eyre!(e))?;
+
+        Ok(embeddings
+            .into_iter()
+            .map(|vec| self.normalize(vec))
+            .collect())
     }
 
     pub fn embed(&mut self, text: String) -> eyre::Result<Vec<f32>> {
@@ -39,5 +45,15 @@ impl Embedder {
                     .ok_or_else(|| eyre::eyre!("empty embedding result"))
                     .cloned()
             })
+            .map(|v| self.normalize(v))
+    }
+
+    fn normalize(&self, vec: Vec<f32>) -> Vec<f32> {
+        let norm = (vec.iter().map(|&x| x * x).sum::<f32>()).sqrt();
+        if norm > 0.0 {
+            vec.iter().map(|&x| x / norm).collect()
+        } else {
+            vec
+        }
     }
 }
