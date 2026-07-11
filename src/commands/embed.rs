@@ -8,9 +8,10 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
     let model_name = embed.model_name.clone();
     let dim = embed.dim.clone() as usize;
 
+    let table =
+        crate::msg_db::msg_fns::ensure_embedding_table(&db.pool, &model_name, dim as i32).await?;
     let batch_size = 32;
-    let unembedded_total =
-        crate::msg_db::msg_fns::get_unembedded_total(&db.pool, &model_name).await?;
+    let unembedded_total = crate::msg_db::msg_fns::get_unembedded_total(&db.pool, &table).await?;
 
     let pb = crate::MPB.add(indicatif::ProgressBar::new(unembedded_total as u64));
     pb.set_style(
@@ -23,8 +24,7 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
     );
 
     let mut batch_count = 0;
-    while let msgs =
-        crate::msg_db::msg_fns::get_unembedded(&db.pool, &model_name, batch_size).await?
+    while let msgs = crate::msg_db::msg_fns::get_unembedded(&db.pool, &table, batch_size).await?
         && !msgs.is_empty()
     {
         if token.is_cancelled() {
