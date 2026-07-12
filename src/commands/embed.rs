@@ -3,14 +3,18 @@ use tokio_util::sync::CancellationToken;
 
 pub async fn run(token: CancellationToken) -> Result<(), Report> {
     tracing::info!("Starting embed command");
-    let mut db = crate::statics::db().await?;
+    let db = crate::statics::db().await?;
     let mut embed = crate::statics::embedder().await.lock().await;
     let model_name = embed.model_name.clone();
     let dim = embed.dim.clone() as usize;
 
     let table =
         crate::msg_db::msg_fns::ensure_embedding_table(&db.pool, &model_name, dim as i32).await?;
-    let batch_size = 32;
+    let vecstore = db.vectors(&model_name, dim).await?;
+
+    // Increased batch size from 32 to 128. Modern embedding libraries (like ONNX/Fastembed)
+    // leverage SIMD/GPU parallel matrix multiplication much better with larger batches.
+    let batch_size = 128;
     let unembedded_total = crate::msg_db::msg_fns::get_unembedded_total(&db.pool, &table).await?;
 
     let pb = crate::MPB.add(indicatif::ProgressBar::new(unembedded_total as u64));
@@ -39,15 +43,13 @@ pub async fn run(token: CancellationToken) -> Result<(), Report> {
 
         let (ids, ctxes_job): (Vec<_>, Vec<_>) = msgs
             .iter()
-            .map(|x| (x.id.0, db.get_context(x.id.0, x)))
+            .map(|x| (x.id.0, db.get_context(x.channel_id.0, x)))
             .unzip();
         let ctxes = futures::future::try_join_all(ctxes_job).await?;
         tracing::debug!(batch = batch_count, "Successfully fetched contexts");
 
         let embeds = embed.embed_vec(ctxes)?;
         tracing::debug!(batch = batch_count, "Successfully generated embeddings");
-
-        let vecstore = db.vectors(&model_name, dim).await?;
 
         vecstore
             .set_batch(ids.into_iter().zip(embeds).collect::<Vec<_>>())
