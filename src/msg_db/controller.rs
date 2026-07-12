@@ -138,7 +138,12 @@ impl MsgDb {
         let database_url = std::env::var("DATABASE_URL")
             .wrap_err("DATABASE_URL must be set for Postgres connection")?;
 
-        let pool = sqlx::PgPool::connect(&database_url)
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(64)
+            .min_connections(1)
+            .acquire_slow_threshold(std::time::Duration::from_secs(5))
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(&database_url)
             .await
             .wrap_err("Failed to connect to Postgres")?;
 
