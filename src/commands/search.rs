@@ -1,20 +1,37 @@
-use eyre::Context;
+use eyre::{Context, ContextCompat};
 
 pub async fn run(model: fastembed::EmbeddingModel, q: impl std::fmt::Display) -> eyre::Result<()> {
     tracing::trace!("Init DB");
     let db = crate::statics::db().await?;
     let mut embedder = crate::statics::embedder(Some(model)).await.lock().await;
     tracing::trace!("Embedder get");
+    let mut reranker = crate::statics::reranker().await.lock().await;
+    tracing::trace!("Reranker get");
 
     let query = q.to_string();
-    let vec_q = embedder.embed(query)?;
+    let vec_q = embedder.embed(query.clone())?;
     let nearest = db
         .vectors(&embedder.model_name, embedder.dim as usize)
         .await?
-        .nearest_to(vec_q, 5)
+        .nearest_to(vec_q, 20)
         .await?;
 
-    for (doc, dst) in nearest {
+    let mut ctx_vec = vec![];
+    for (msg, _) in nearest.iter() {
+        let msg_chid = msg.channel_id.0;
+        let msgchain = db.get_context(msg_chid, &msg).await?;
+        ctx_vec.push(msgchain);
+    }
+
+    let ranked_msg = reranker
+        .rerank(query.as_str(), &ctx_vec)?
+        .into_iter()
+        .map(|x| nearest.get(x.1))
+        .take(10)
+        .collect::<Option<Vec<_>>>()
+        .wrap_err("UNEXPECTED: Failed to get ranked message")?;
+
+    for (doc, dst) in ranked_msg {
         let msg_chid = doc.channel_id.0;
         let msgchain = db.get_context(msg_chid, &doc).await?;
         println!("DISTANCE: {dst} | {doc}\nMSG_CHAIN: {msgchain}\n\n");

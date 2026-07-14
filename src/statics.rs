@@ -5,6 +5,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::{
     APP_DIRECTORIES, discord::ReqwestHttpClient, embedder::Embedder, msg_db::controller::MsgDb,
+    reranker::Reranker,
 };
 
 static DB: OnceLock<Mutex<MsgDb>> = OnceLock::new();
@@ -46,5 +47,20 @@ pub async fn embedder(model: Option<fastembed::EmbeddingModel>) -> &'static Mute
                 ))
                 .with_show_download_progress(true);
         Mutex::new(Embedder::new(embed_opt).expect("Failed initializing embedder"))
+    })
+}
+
+static RERANKER: OnceLock<Mutex<Reranker>> = OnceLock::new();
+pub async fn reranker() -> &'static Mutex<Reranker> {
+    tracing::trace!("Init reranker");
+    RERANKER.get_or_init(|| {
+        let embed_opt =
+            fastembed::RerankInitOptions::new(fastembed::RerankerModel::JINARerankerV1TurboEn)
+                .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
+                .with_execution_providers(crate::accel::execution_providers_for(
+                    crate::accel::Accel::Gpu,
+                ))
+                .with_show_download_progress(true);
+        Mutex::new(Reranker::new(embed_opt).expect("Failed initializing embedder"))
     })
 }
