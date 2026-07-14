@@ -1,10 +1,10 @@
 use color_eyre::Report;
 use tokio_util::sync::CancellationToken;
 
-pub async fn run(token: CancellationToken) -> Result<(), Report> {
+pub async fn run(model: fastembed::EmbeddingModel, token: CancellationToken) -> Result<(), Report> {
     tracing::info!("Starting embed command");
     let db = crate::statics::db().await?;
-    let mut embed = crate::statics::embedder().await.lock().await;
+    let mut embed = crate::statics::embedder(Some(model)).await.lock().await;
     let model_name = embed.model_name.clone();
     let dim = embed.dim.clone() as usize;
 

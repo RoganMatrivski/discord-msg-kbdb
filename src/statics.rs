@@ -35,15 +35,16 @@ pub async fn discord_client() -> eyre::Result<&'static DiscordClient<ReqwestHttp
 }
 
 static EMBEDDER: OnceLock<Mutex<Embedder>> = OnceLock::new();
-pub async fn embedder() -> &'static Mutex<Embedder> {
+pub async fn embedder(model: Option<fastembed::EmbeddingModel>) -> &'static Mutex<Embedder> {
     tracing::trace!("Init embedder");
     EMBEDDER.get_or_init(|| {
-        let embed_opt = fastembed::InitOptions::new(fastembed::EmbeddingModel::NomicEmbedTextV15)
-            .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
-            .with_execution_providers(crate::accel::execution_providers_for(
-                crate::accel::Accel::Gpu,
-            ))
-            .with_show_download_progress(true);
+        let embed_opt =
+            fastembed::InitOptions::new(model.unwrap_or(fastembed::EmbeddingModel::BGESmallENV15Q))
+                .with_cache_dir(APP_DIRECTORIES.cache.join("text_embed").clone())
+                .with_execution_providers(crate::accel::execution_providers_for(
+                    crate::accel::Accel::Gpu,
+                ))
+                .with_show_download_progress(true);
         Mutex::new(Embedder::new(embed_opt).expect("Failed initializing embedder"))
     })
 }

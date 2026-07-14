@@ -82,11 +82,11 @@ async fn main() -> Result<(), Report> {
         init::Commands::Fetch { channel_ids } => {
             commands::fetch::run(channel_ids, token).await?;
         }
-        init::Commands::Embed {} => {
-            commands::embed::run(token).await?;
+        init::Commands::Embed { model } => {
+            commands::embed::run(fastembed::EmbeddingModel::from(model.model), token).await?;
         }
-        init::Commands::Search { query } => {
-            commands::search::run(query).await?;
+        init::Commands::Search { model, query } => {
+            commands::search::run(fastembed::EmbeddingModel::from(model.model), query).await?;
         }
     }
 
