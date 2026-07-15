@@ -224,92 +224,39 @@ impl MsgDb {
         super::msg_fns::get_msg_chain(&self.pool, msg.id.0 as i64).await
     }
 
+    pub async fn get_msg_chain_batch(
+        &self,
+        msgs: &[&::discord::Message],
+    ) -> eyre::Result<std::collections::HashMap<i64, (Option<RawMessage>, Vec<RawMessage>)>> {
+        let batch = msgs
+            .iter()
+            .map(|x| (x.channel_id.0 as i64, x.id.0 as i64))
+            .collect::<Vec<_>>();
+        super::msg_fns::get_msg_chain_batch(&self.pool, &batch, 100).await
+    }
+
     pub async fn get_context(
         &self,
         channel_id: u64,
         msg: &::discord::Message,
     ) -> eyre::Result<String> {
         tracing::trace!(channel_id, message_id = msg.id.0, "Starting get_context");
-        let prev_msg = self.channel(channel_id).get_prev(msg.id.0).await?;
-        tracing::trace!(
-            channel_id,
-            message_id = msg.id.0,
-            previous_message_exists = prev_msg.is_some(),
-            "Retrieved previous message"
-        );
-        let chain_msg = self.get_msg_chain(msg).await?;
-        tracing::trace!(
-            channel_id,
-            message_id = msg.id.0,
-            chain_length = chain_msg.len(),
-            "Retrieved message chain"
-        );
-        let second_chain_msg = chain_msg.get(1);
-        let chain_msg = if let Some(pm) = &prev_msg
-            && let Some(sm) = second_chain_msg
-            && pm.id.0 == sm.id as u64
-        {
-            tracing::trace!(
-                channel_id,
-                message_id = msg.id.0,
-                "Using first message in chain"
-            );
-            &chain_msg[..1]
-        } else {
-            tracing::trace!(channel_id, message_id = msg.id.0, "Using full chain");
-            &chain_msg[..]
-        };
-        let prev_msgstr = prev_msg.map(|p| format!("[prev] {}", p.get_string()));
-        tracing::trace!(
-            channel_id,
-            message_id = msg.id.0,
-            previous_message_content = prev_msgstr.as_ref().map(|s| s.as_str()).unwrap_or("None"),
-            "Formatted previous message"
-        );
-        let chain_msgstr = chain_msg
-            .iter()
-            .enumerate()
-            .map(|(i, x)| {
-                tracing::trace!(
-                    channel_id,
-                    message_id = msg.id.0,
-                    chain_index = i,
-                    "Processing chain message"
-                );
-                let tag = if i == 0 {
-                    "[current]".to_string()
-                } else {
-                    format!("[chain-{i}]")
-                };
-                let content = x.get_string();
-                let lines = content
-                    .lines()
-                    .enumerate()
-                    .map(|(line_i, line)| {
-                        if line_i == 0 {
-                            format!("{tag} {line}")
-                        } else {
-                            format!("{}{line}", " ".repeat(tag.len() + 1))
-                        }
-                    })
-                    .join("\n");
-                tracing::trace!(
-                    channel_id,
-                    message_id = msg.id.0,
-                    chain_index = i,
-                    "Formatted chain message"
-                );
-                lines
-            })
-            .rev();
-        let result = prev_msgstr.into_iter().chain(chain_msgstr).join("\n");
-        tracing::trace!(
-            channel_id,
-            message_id = msg.id.0,
-            result_length = result.len(),
-            "Finished get_context"
-        );
-        Ok(result)
+        let channel = self.channel(channel_id);
+        let (prev_msg, chain_msg) =
+            tokio::try_join!(channel.get_prev(msg.id.0), self.get_msg_chain(msg))?;
+        Ok(format_context(prev_msg, chain_msg))
+    }
+
+    pub async fn get_context_batch(
+        &self,
+        requests: &[(i64, i64)],
+        max_depth: i64,
+    ) -> eyre::Result<std::collections::HashMap<i64, String>> {
+        let raw = super::msg_fns::get_msg_chain_batch(&self.pool, requests, max_depth).await?;
+        Ok(raw
+            .into_iter()
+            .map(|(root_id, (prev, chain))| (root_id, format_context(prev, chain)))
+            .collect())
     }
 
     pub fn channel<'db>(&'db self, channel_id: u64) -> ChannelMsgDb<'db> {
@@ -428,4 +375,71 @@ async fn query_single_id_2(
         .fetch_optional(pool)
         .await?;
     Ok(row.map(|r| r.get::<i64, _>(0) as u64))
+}
+
+use super::msg_fns::RawMessage;
+trait ContextMsg {
+    fn msg_id(&self) -> u64;
+    fn get_string(&self) -> String;
+}
+
+impl ContextMsg for ::discord::Message {
+    fn msg_id(&self) -> u64 {
+        self.id.0
+    }
+    fn get_string(&self) -> String {
+        self.get_string()
+    } // whatever it already does
+}
+
+impl ContextMsg for RawMessage {
+    fn msg_id(&self) -> u64 {
+        self.id as u64
+    }
+    fn get_string(&self) -> String {
+        self.get_string()
+    }
+}
+
+fn format_context<P: ContextMsg>(prev_msg: Option<P>, chain_msg: Vec<RawMessage>) -> String {
+    // If the previous message is actually the same message as chain_msg[1]
+    // (i.e. the reply chain already includes it), drop everything after
+    // the first chain entry so we don't duplicate it via [prev].
+    let second_chain_msg = chain_msg.get(1);
+    let chain_msg: &[RawMessage] = if let Some(pm) = &prev_msg
+        && let Some(sm) = second_chain_msg
+        && pm.msg_id() == sm.msg_id()
+    {
+        &chain_msg[..1]
+    } else {
+        &chain_msg[..]
+    };
+
+    let prev_msgstr = prev_msg.map(|p| format!("[prev] {}", p.get_string()));
+
+    let chain_msgstr = chain_msg
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let tag = if i == 0 {
+                "[current]".to_string()
+            } else {
+                format!("[chain-{i}]")
+            };
+            let content = x.get_string();
+            content
+                .lines()
+                .enumerate()
+                .map(|(line_i, line)| {
+                    if line_i == 0 {
+                        format!("{tag} {line}")
+                    } else {
+                        format!("{}{line}", " ".repeat(tag.len() + 1))
+                    }
+                })
+                .join("\n")
+        })
+        .rev();
+
+    prev_msgstr.into_iter().chain(chain_msgstr).join("\n")
 }

@@ -5,11 +5,11 @@
 ///
 /// Timestamp storage: Unix milliseconds as `i64`.
 /// JSON overflow fields: `embeds_json`, `components_json`, `poll_json`, `nonce_json`.
-
 // ── Embedded helpers ──────────────────────────────────────────────────────────
+use serde::Deserialize;
 
 /// Flattened into the `reactions` table as `emoji_id`, `emoji_name`, `emoji_animated`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PartialEmoji {
     pub id: Option<u64>,
     pub name: Option<String>,
@@ -17,7 +17,7 @@ pub struct PartialEmoji {
 }
 
 /// `MessageType` as an integer discriminant.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub enum MessageKind {
     Default,
     RecipientAdd,
@@ -135,7 +135,7 @@ pub struct Channel {
 
 // ── User ──────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct User {
     pub id: u64,
     pub username: String,
@@ -149,7 +149,7 @@ pub struct User {
 
 // ── Message ───────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub id: u64,
     pub channel_id: u64,
@@ -178,7 +178,7 @@ pub struct Message {
 
 // ── Attachment ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Attachment {
     pub id: u64,
     pub message_id: u64,
@@ -198,7 +198,7 @@ pub struct Attachment {
 
 // ── Reaction ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Reaction {
     pub id: Option<u64>, // None before insert; set by DB ROWID / RETURNING
     pub message_id: u64,
@@ -217,7 +217,7 @@ pub struct MessageMention {
 
 // ── StickerItem ───────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct StickerItem {
     pub id: u64,
     pub message_id: u64,

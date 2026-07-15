@@ -1,4 +1,6 @@
 use color_eyre::Report;
+use eyre::ContextCompat;
+use itertools::Itertools;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run(model: fastembed::EmbeddingModel, token: CancellationToken) -> Result<(), Report> {
@@ -41,24 +43,26 @@ pub async fn run(model: fastembed::EmbeddingModel, token: CancellationToken) -> 
             "Processing batch"
         );
 
-        let (ids, ctxes_job): (Vec<_>, Vec<_>) = msgs
+        let id_pairs = msgs
             .iter()
-            .map(|x| (x.id.0, db.get_context(x.channel_id.0, x)))
-            .unzip();
-        let ctxes = futures::future::try_join_all(ctxes_job).await?;
+            .map(|msg| (msg.channel_id.0 as i64, msg.id.0 as i64))
+            .collect_vec();
+        let ctx_map = db.get_context_batch(&id_pairs, 1000).await?;
+        let ctx_vec = id_pairs
+            .iter()
+            .map(|(_, x)| ctx_map.get(x).map(|x| x.clone()))
+            .collect::<Option<Vec<_>>>()
+            .wrap_err("UNEXPECTED: Cannot find all context for batch")?;
         tracing::debug!(batch = batch_count, "Successfully fetched contexts");
 
-        let embeds = embed.embed_vec(ctxes)?;
+        let ids = msgs.iter().map(|msg| msg.id.0).collect_vec();
+
+        let embeds = embed.embed_vec(ctx_vec)?;
         tracing::debug!(batch = batch_count, "Successfully generated embeddings");
 
         vecstore
             .set_batch(ids.into_iter().zip(embeds).collect::<Vec<_>>())
             .await?;
-
-        // for (id, embed) in ids.into_iter().zip(embeds) {
-        //     tracing::trace!(message_id = id, "Setting vector for message");
-        //     vecstore.set(id, embed).await?
-        // }
 
         tracing::debug!(batch = batch_count, "Committed batch");
 

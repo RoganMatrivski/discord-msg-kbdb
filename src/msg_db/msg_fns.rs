@@ -1516,7 +1516,8 @@ pub async fn get_unembedded(
          FROM messages m
          WHERE NOT EXISTS (
            SELECT 1 FROM {table} me WHERE me.message_id = m.id
-         ) LIMIT $1"
+         ) AND m.content IS NOT NULL
+           AND m.content <> '' LIMIT $1"
     ));
 
     let rows = sqlx::query(sql).bind(limit as i64).fetch_all(pool).await?;
@@ -1537,9 +1538,80 @@ pub async fn get_unembedded_total(pool: &PgPool, table: &str) -> eyre::Result<u6
          FROM messages m
          WHERE NOT EXISTS (
            SELECT 1 FROM {table} me WHERE me.message_id = m.id
-         )"
+         ) AND m.content IS NOT NULL
+           AND m.content <> ''"
     ));
 
     let count: i64 = sqlx::query_scalar(sql).fetch_one(pool).await?;
     Ok(count as u64)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChainRow {
+    #[sqlx(flatten)]
+    pub msg: RawMessage,
+    pub root_id: i64,
+    pub depth: i32,
+}
+
+pub async fn get_msg_chain_batch(
+    pool: &PgPool,
+    requests: &[(i64, i64)], // (channel_id, msg_id)
+    max_depth: i64,
+) -> eyre::Result<std::collections::HashMap<i64, (Option<RawMessage>, Vec<RawMessage>)>> {
+    let msg_ids: Vec<i64> = requests.iter().map(|(_, id)| *id).collect();
+    let channel_ids: Vec<i64> = requests.iter().map(|(c, _)| *c).collect();
+
+    let sql = format!(
+        "WITH RECURSIVE chain AS (
+            SELECT {MSG_COLS}, id AS root_id, 0 AS depth
+            FROM messages
+            WHERE id = ANY($1::bigint[])
+            UNION ALL
+            SELECT m.id, m.channel_id, m.guild_id, m.author_id, m.content,
+                   m.timestamp_ms, m.edited_timestamp_ms, m.tts, m.mention_everyone,
+                   m.pinned, m.webhook_id, m.kind, m.kind_raw, m.application_id,
+                   m.flags, m.referenced_message_id, m.mention_role_ids,
+                   m.embeds_json, m.components_json, m.poll_json, m.nonce_json,
+                   chain.root_id, chain.depth + 1
+            FROM messages m
+            JOIN chain ON m.id = chain.referenced_message_id
+            WHERE chain.depth < $2
+        ),
+        prevs AS (
+            SELECT v.root_id, p.*
+            FROM UNNEST($1::bigint[], $3::bigint[]) AS v(root_id, channel_id)
+            JOIN LATERAL (
+                SELECT {MSG_COLS}
+                FROM messages
+                WHERE channel_id = v.channel_id AND id < v.root_id
+                ORDER BY id DESC
+                LIMIT 1
+            ) p ON true
+        )
+        SELECT {MSG_COLS}, root_id, depth FROM chain
+        UNION ALL
+        SELECT {MSG_COLS}, root_id, -1 AS depth FROM prevs
+        ORDER BY root_id, depth ASC"
+    );
+
+    let rows: Vec<ChainRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&msg_ids)
+        .bind(max_depth)
+        .bind(&channel_ids)
+        .fetch_all(pool)
+        .await
+        .wrap_err("get_msg_chain_batch recursive query")?;
+
+    let mut out: std::collections::HashMap<i64, (Option<RawMessage>, Vec<RawMessage>)> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let entry = out.entry(row.root_id).or_default();
+        if row.depth == -1 {
+            entry.0 = Some(row.msg);
+        } else {
+            entry.1.push(row.msg);
+        }
+    }
+    Ok(out)
 }

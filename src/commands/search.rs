@@ -1,4 +1,5 @@
 use eyre::{Context, ContextCompat};
+use itertools::Itertools;
 
 pub async fn run(model: fastembed::EmbeddingModel, q: impl std::fmt::Display) -> eyre::Result<()> {
     tracing::trace!("Init DB");
@@ -13,15 +14,20 @@ pub async fn run(model: fastembed::EmbeddingModel, q: impl std::fmt::Display) ->
     let nearest = db
         .vectors(&embedder.model_name, embedder.dim as usize)
         .await?
-        .nearest_to(vec_q, 20)
+        .nearest_to(vec_q, 100)
         .await?;
 
-    let mut ctx_vec = vec![];
-    for (msg, _) in nearest.iter() {
-        let msg_chid = msg.channel_id.0;
-        let msgchain = db.get_context(msg_chid, &msg).await?;
-        ctx_vec.push(msgchain);
-    }
+    let id_pairs = nearest
+        .iter()
+        .map(|(msg, _)| (msg.channel_id.0 as i64, msg.id.0 as i64))
+        .collect_vec();
+    let ctx_map = db.get_context_batch(&id_pairs, 1000).await?;
+
+    let ctx_vec = id_pairs
+        .iter()
+        .map(|(_, x)| ctx_map.get(x))
+        .collect::<Option<Vec<_>>>()
+        .wrap_err("UNEXPECTED: Cannot find all context for batch")?;
 
     let ranked_msg = reranker
         .rerank(query.as_str(), &ctx_vec)?
