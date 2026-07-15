@@ -17,7 +17,7 @@ pub struct PartialEmoji {
 }
 
 /// `MessageType` as an integer discriminant.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MessageKind {
     Default,
     RecipientAdd,
@@ -106,6 +106,16 @@ impl MessageKind {
     }
 }
 
+impl<'de> Deserialize<'de> for MessageKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let n = i64::deserialize(deserializer)?;
+        Ok(MessageKind::from_discriminant(n))
+    }
+}
+
 // ── Guild ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -169,11 +179,20 @@ pub struct Message {
     pub flags: Option<u64>,
     pub referenced_message_id: Option<u64>,
     /// JSON array of u64 snowflakes.
+    #[serde(deserialize_with = "deserialize_role_ids")]
     pub mention_role_ids: Vec<u64>,
     pub embeds_json: Option<String>,
     pub components_json: Option<String>,
     pub poll_json: Option<String>,
     pub nonce_json: Option<String>,
+}
+
+fn deserialize_role_ids<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    serde_json::from_str(&s).map_err(serde::de::Error::custom)
 }
 
 // ── Attachment ────────────────────────────────────────────────────────────────

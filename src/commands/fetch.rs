@@ -1,8 +1,6 @@
 use crate::{discord::ReqwestHttpClient, msg_db::controller::MsgDb};
 use color_eyre::Report;
 use discord::DiscordClient;
-use eyre::Context;
-use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run<I>(channel_ids: I, token: CancellationToken) -> Result<(), Report>
@@ -82,10 +80,10 @@ async fn fill(
         }
         match dir {
             Direction::Before => {
-                tracing::trace!(channel_id = %ch_id, before_id = %cursor, "Fetching batch")
+                tracing::debug!(channel_id = %ch_id, before_id = %cursor, "Fetching batch")
             }
             Direction::After => {
-                tracing::trace!(channel_id = %ch_id, after_id = %cursor, "Fetching batch")
+                tracing::debug!(channel_id = %ch_id, after_id = %cursor, "Fetching batch")
             }
         };
         let fetch = match dir {
@@ -110,12 +108,19 @@ async fn fill(
             count = msgs.len(),
             "batch fetched"
         );
-        let last_msg_id = msgs.last().unwrap().id;
+
+        // Discord always returns messages newest -> oldest, regardless of
+        // whether `before` or `after` was used. So:
+        // - Before: keep walking backward -> advance cursor to the oldest id (last)
+        // - After:  keep walking forward  -> advance cursor to the newest id (first)
+        let next_cursor = match dir {
+            Direction::Before => msgs.last().unwrap().id,
+            Direction::After => msgs.first().unwrap().id,
+        };
+
         tracing::trace!(channel_id = %ch_id, batch_size = msgs.len(), "Processing batch");
-
         db.add_batch(msgs).await?;
-
-        cursor = last_msg_id;
+        cursor = next_cursor;
     }
     Ok(())
 }

@@ -184,13 +184,15 @@ impl MsgDb {
 
     pub async fn add(&self, msg: ::discord::Message) -> eyre::Result<()> {
         tracing::trace!(msg_id = msg.id.0, "Saving message");
-        super::msg_fns::save(&self.pool, msg).await?;
+        super::msg_fns::save_batch(&self.pool, vec![msg]).await?;
         tracing::trace!("Done!");
         Ok(())
     }
 
     pub async fn get(&self, msg_id: u64) -> eyre::Result<Option<::discord::Message>> {
-        super::msg_fns::load_message(&self.pool, msg_id).await
+        super::msg_fns::load_messages_batch(&self.pool, &[msg_id])
+            .await
+            .map(|x| x.into_iter().next())
     }
 
     pub async fn get_next(
@@ -221,7 +223,7 @@ impl MsgDb {
         &self,
         msg: &::discord::Message,
     ) -> eyre::Result<Vec<super::msg_fns::RawMessage>> {
-        super::msg_fns::get_msg_chain(&self.pool, msg.id.0 as i64).await
+        super::msg_fns::get_msg_chain(&self.pool, msg.channel_id.0 as i64, msg.id.0 as i64).await
     }
 
     pub async fn get_msg_chain_batch(
@@ -293,7 +295,9 @@ impl<'a> ChannelMsgDb<'a> {
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.pool, id).await,
+            Some(id) => super::msg_fns::load_messages_batch(self.pool, &[id])
+                .await
+                .map(|x| x.into_iter().next()),
             None => Ok(None),
         }
     }
@@ -306,7 +310,9 @@ impl<'a> ChannelMsgDb<'a> {
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.pool, id).await,
+            Some(id) => super::msg_fns::load_messages_batch(self.pool, &[id])
+                .await
+                .map(|x| x.into_iter().next()),
             None => Ok(None),
         }
     }
@@ -320,7 +326,9 @@ impl<'a> ChannelMsgDb<'a> {
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.pool, id).await,
+            Some(id) => super::msg_fns::load_messages_batch(self.pool, &[id])
+                .await
+                .map(|x| x.into_iter().next()),
             None => Ok(None),
         }
     }
@@ -334,7 +342,9 @@ impl<'a> ChannelMsgDb<'a> {
         )
         .await?;
         match id {
-            Some(id) => super::msg_fns::load_message(self.pool, id).await,
+            Some(id) => super::msg_fns::load_messages_batch(self.pool, &[id])
+                .await
+                .map(|x| x.into_iter().next()),
             None => Ok(None),
         }
     }
